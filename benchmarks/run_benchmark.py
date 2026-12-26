@@ -24,7 +24,7 @@ _REPO = Path(__file__).resolve().parents[1]
 if str(_REPO) not in sys.path:
     sys.path.insert(0, str(_REPO))
 
-import muse_memory_kb as mkb  # noqa: E402
+import md_kb as mkb  # noqa: E402
 
 from benchmarks import gen_corpus  # noqa: E402
 from benchmarks import md_scan  # noqa: E402
@@ -40,8 +40,8 @@ GROUP BY ym
 ORDER BY ym
 """.strip()
 
-PY = os.environ.get("MUSE_MEMORY_KB_PYTHON", sys.executable)
-MKB_SCRIPT = str(_REPO / "muse_memory_kb.py")
+PY = os.environ.get("MD_KB_PYTHON", sys.executable)
+MD_KB_SCRIPT = str(_REPO / "md_kb.py")
 MD_SCAN_SCRIPT = str(_REPO / "benchmarks" / "md_scan.py")
 
 RESULTS_PATH = _REPO / "benchmarks" / "RESULTS.md"
@@ -292,7 +292,7 @@ def _sqlite_api_aggregate(corpus_dir: str, db: str) -> StageOut:
 
 def _sqlite_cli_aggregate(corpus_dir: str, db: str) -> StageOut:
     proc = subprocess.run(
-        [PY, MKB_SCRIPT, "sql", db, MONTHLY_SQL, "--json"],
+        [PY, MD_KB_SCRIPT, "sql", db, MONTHLY_SQL, "--json"],
         capture_output=True,
         text=True,
         check=True,
@@ -481,7 +481,7 @@ def _sqlite_cli_stage1(
     proc = subprocess.run(
         [
             PY,
-            MKB_SCRIPT,
+            MD_KB_SCRIPT,
             "search",
             db,
             *query.split(),
@@ -518,7 +518,7 @@ def _sqlite_cli_stage2(db: str, out: StageOut) -> tuple[str, float]:
     sid = by_key[out.keys[0]]
     t0 = time.perf_counter()
     proc = subprocess.run(
-        [PY, MKB_SCRIPT, "get", db, str(sid), "--json"],
+        [PY, MD_KB_SCRIPT, "get", db, str(sid), "--json"],
         capture_output=True,
         text=True,
         check=True,
@@ -674,7 +674,7 @@ def benchmark_scale(
     queries = _load_queries(Path(corpus_dir) / "manifest.json")
 
     t0 = time.perf_counter()
-    mkb.build(corpus_dir, db_path, "muse")
+    mkb.build(corpus_dir, db_path, "daily")
     build_ms = (time.perf_counter() - t0) * 1000
 
     md_bytes = manifest["total_bytes"]
@@ -913,7 +913,7 @@ def _format_results_md(
     meta: dict[str, Any],
 ) -> str:
     lines: list[str] = []
-    lines.append("# muse-memory-kb benchmarks\n")
+    lines.append("# md-kb benchmarks\n")
     lines.append(f"- Generated: {meta['generated']}\n")
     lines.append(f"- Git commit: `{meta['git_commit']}`\n")
     lines.append(f"- Python: {meta['python']}\n")
@@ -988,7 +988,7 @@ def _format_results_md(
 
     lines.append(
         "\n## Scope\n\n"
-        "Synthetic corpus; not representative of production muse logs. "
+        "Synthetic corpus; not representative of production daily logs. "
         "First-run samples assume a warm page cache unless you cold-boot the host. "
         "Track A / B differ only in SQLite and Markdown invocation (CLI vs API); "
         "grep/rg Stage 1 is subprocess on both tracks (Track A Stage 2 via "
@@ -1003,7 +1003,7 @@ def _format_results_md(
 
 def main(argv: list[str] | None = None) -> None:
     argv = argv if argv is not None else sys.argv[1:]
-    p = argparse.ArgumentParser(description="Run muse-memory-kb benchmarks.")
+    p = argparse.ArgumentParser(description="Run md-kb benchmarks.")
     p.add_argument(
         "--scales",
         default="58",
