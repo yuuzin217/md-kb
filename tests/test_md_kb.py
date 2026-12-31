@@ -397,7 +397,7 @@ class MDKBTests(unittest.TestCase):
             capture_output=True,
             text=True,
         )
-        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.returncode, 2)
         self.assertNotIn("Traceback", r.stderr)
         err = json.loads(r.stderr)
         self.assertIn("error", err)
@@ -933,7 +933,7 @@ class MDKBTests(unittest.TestCase):
             text=True,
             env=env,
         )
-        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.returncode, 2)
         err = json.loads(r.stderr)
         self.assertIn("error", err)
 

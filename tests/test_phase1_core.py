@@ -8,8 +8,10 @@ import random
 import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from io import StringIO
 from pathlib import Path
@@ -107,14 +109,15 @@ class Phase1CoreTests(unittest.TestCase):
         os.makedirs(src)
         p = self._write("a.md", "## A\n\nv1\n", base=src)
         mkb.build(src, self.db, "generic")
+        st_before = os.stat(p)
         with open(p, "w", encoding="utf-8") as f:
             f.write("## A\n\nv2\n")
-        st = os.stat(p)
-        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
-        out = mkb.sync(src, self.db, "generic")
-        self.assertEqual(out["updated"], 1)
+        os.utime(p, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+        out = mkb.sync(src, self.db, "generic", checksum=False)
+        self.assertEqual(out["unchanged"], 1)
+        self.assertEqual(out["updated"], 0)
         out2 = mkb.sync(src, self.db, "generic", checksum=True)
-        self.assertEqual(out2["unchanged"], 1)
+        self.assertEqual(out2["updated"], 1)
 
     def test_sync_zero_write_shortcut(self):
         src = os.path.join(self.tmp, "src")
@@ -547,6 +550,399 @@ class Phase1CoreTests(unittest.TestCase):
             self.assertLessEqual(n, len(text.splitlines()))
             if n:
                 self.assertTrue(meta)
+
+
+class Phase1ReviewFixTests(unittest.TestCase):
+    """§9 gaps closed after adversarial review round 1."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db = os.path.join(self.tmp, "index.db")
+        self.py = sys.executable
+        self.script = str(REPO / "md_kb.py")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write(self, rel: str, content: str, base: str | None = None) -> str:
+        root = base if base is not None else self.tmp
+        path = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+        return path
+
+    def test_sync_config_creates_db_when_missing(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        self._write("a.md", "## A\n\nhello\n", base=src)
+        cfg = os.path.join(self.tmp, "c.json")
+        with open(cfg, "w") as f:
+            json.dump(
+                {
+                    "db": self.db,
+                    "sources": [
+                        {"name": "s1", "path": src, "profile": "generic"}
+                    ],
+                },
+                f,
+            )
+        out = mkb.sync(config=cfg)
+        self.assertEqual(out["mode"], "full")
+        self.assertTrue(os.path.isfile(self.db))
+
+    def test_build_config_rejects_symlink_db_path(self):
+        victim = os.path.join(self.tmp, "victim.db")
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        self._write("a.md", "## A\n\nx\n", base=src)
+        mkb.build(src, victim, "generic")
+        link = os.path.join(self.tmp, "link.db")
+        os.symlink(victim, link)
+        cfg = os.path.join(self.tmp, "c.json")
+        with open(cfg, "w") as f:
+            json.dump(
+                {
+                    "db": link,
+                    "sources": [
+                        {"name": "s1", "path": src, "profile": "generic"}
+                    ],
+                },
+                f,
+            )
+        with self.assertRaises(mkb.MDKBError):
+            mkb.build(config=cfg)
+
+    def test_multisource_search_includes_source_when_unfiltered(self):
+        s1 = os.path.join(self.tmp, "s1")
+        s2 = os.path.join(self.tmp, "s2")
+        os.makedirs(s1)
+        os.makedirs(s2)
+        self._write("a.md", "## A\n\nneedle one\n", base=s1)
+        self._write("b.md", "## B\n\nneedle two\n", base=s2)
+        cfg = os.path.join(self.tmp, "c.json")
+        with open(cfg, "w") as f:
+            json.dump(
+                {
+                    "db": self.db,
+                    "sources": [
+                        {"name": "alpha", "path": s1, "profile": "generic"},
+                        {"name": "beta", "path": s2, "profile": "generic"},
+                    ],
+                },
+                f,
+            )
+        mkb.build(config=cfg)
+        hits = mkb.search(self.db, "needle")
+        self.assertEqual(len(hits), 2)
+        sources = {h["source"] for h in hits}
+        self.assertEqual(sources, {"alpha", "beta"})
+        hits_like = mkb.search(self.db, "ne")
+        self.assertTrue(all("source" in h for h in hits_like))
+
+    def test_parallel_sync_no_integrity_error(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        mkb.build(src, self.db, "generic")
+        for i in range(80):
+            self._write(
+                f"f{i:03d}.md",
+                f"## H{i}\n\n" + ("word " * 50) + "\n",
+                base=src,
+            )
+        go = os.path.join(self.tmp, "go")
+        code = f"""
+import os, sys, time
+sys.path.insert(0, {str(REPO)!r})
+import md_kb as m
+while not os.path.exists({go!r}):
+    time.sleep(0.005)
+try:
+    r = m.sync({src!r}, {self.db!r}, "generic")
+    print("OK", r["added"], r["unchanged"])
+except Exception as e:
+    print("ERR", type(e).__name__, e)
+"""
+        p1 = subprocess.Popen(
+            [self.py, "-c", code], stdout=subprocess.PIPE, text=True
+        )
+        p2 = subprocess.Popen(
+            [self.py, "-c", code], stdout=subprocess.PIPE, text=True
+        )
+        time.sleep(0.2)
+        open(go, "w").close()
+        o1 = p1.communicate(timeout=60)[0]
+        o2 = p2.communicate(timeout=60)[0]
+        self.assertNotIn("ERR IntegrityError", o1 + o2)
+        con = sqlite3.connect(self.db)
+        self.assertEqual(con.execute("SELECT COUNT(*) FROM docs").fetchone()[0], 80)
+        con.close()
+
+    def test_sync_batch_commit_survives_midway_failure(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        mkb.build(src, self.db, "generic")
+        for i in range(65):
+            self._write(f"f{i:03d}.md", f"## H{i}\n\nbody\n", base=src)
+        orig = mkb._apply_doc_change
+        count = [0]
+
+        def fail_at_55(*a, **kw):
+            count[0] += 1
+            if count[0] == 55:
+                raise RuntimeError("injected")
+            return orig(*a, **kw)
+
+        with mock.patch.object(mkb, "_apply_doc_change", side_effect=fail_at_55):
+            with self.assertRaises(RuntimeError):
+                mkb.sync(src, self.db, "generic")
+        con = sqlite3.connect(self.db)
+        n = con.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
+        con.close()
+        self.assertEqual(n, 50)
+        out = mkb.sync(src, self.db, "generic")
+        self.assertEqual(out["added"], 15)
+        con = sqlite3.connect(self.db)
+        self.assertEqual(con.execute("SELECT COUNT(*) FROM docs").fetchone()[0], 65)
+        con.close()
+
+    def test_sync_busy_then_recovers(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        self._write("a.md", "## A\n\nhello\n", base=src)
+        mkb.build(src, self.db, "generic")
+        self._write("b.md", "## B\n\nworld\n", base=src)
+        locker = sqlite3.connect(self.db, isolation_level=None)
+        locker.execute("BEGIN EXCLUSIVE")
+        with self.assertRaises(mkb.MDKBError) as ctx:
+            mkb.sync(src, self.db, "generic")
+        self.assertIn("busy", str(ctx.exception).lower())
+        locker.execute("ROLLBACK")
+        locker.close()
+        out = mkb.sync(src, self.db, "generic")
+        self.assertEqual(out["added"], 1)
+
+    def test_touch_only_updates_mtime_counts_unchanged(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        p = self._write("a.md", "## A\n\nhello\n", base=src)
+        mkb.build(src, self.db, "generic")
+        st = os.stat(p)
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+        out = mkb.sync(src, self.db, "generic")
+        self.assertEqual(out["unchanged"], 1)
+        self.assertEqual(out["updated"], 0)
+
+    def test_last_updated_at_only_for_changed_sources(self):
+        s1 = os.path.join(self.tmp, "s1")
+        s2 = os.path.join(self.tmp, "s2")
+        os.makedirs(s1)
+        os.makedirs(s2)
+        self._write("a.md", "## A\n\none\n", base=s1)
+        self._write("b.md", "## B\n\ntwo\n", base=s2)
+        cfg = os.path.join(self.tmp, "c.json")
+        with open(cfg, "w") as f:
+            json.dump(
+                {
+                    "db": self.db,
+                    "sources": [
+                        {"name": "s1", "path": s1, "profile": "generic"},
+                        {"name": "s2", "path": s2, "profile": "generic"},
+                    ],
+                },
+                f,
+            )
+        mkb.build(config=cfg)
+        con = sqlite3.connect(self.db)
+        con.execute(
+            "UPDATE sources SET last_updated_at = '2020-01-01T00:00:00Z'"
+        )
+        con.commit()
+        s2_before = con.execute(
+            "SELECT last_updated_at FROM sources WHERE name='s2'"
+        ).fetchone()[0]
+        con.close()
+        self._write("a.md", "## A\n\none modified\n", base=s1)
+        mkb.sync(config=cfg)
+        con = sqlite3.connect(self.db)
+        s1_after = con.execute(
+            "SELECT last_updated_at FROM sources WHERE name='s1'"
+        ).fetchone()[0]
+        s2_after = con.execute(
+            "SELECT last_updated_at FROM sources WHERE name='s2'"
+        ).fetchone()[0]
+        con.close()
+        self.assertNotEqual(s1_after, "2020-01-01T00:00:00Z")
+        self.assertEqual(s2_after, s2_before)
+
+    def test_empty_source_root_drift_updates_sources_row(self):
+        r1 = os.path.join(self.tmp, "r1")
+        r2 = os.path.join(self.tmp, "r2")
+        os.makedirs(r1)
+        cfg = os.path.join(self.tmp, "c.json")
+        with open(cfg, "w") as f:
+            json.dump(
+                {
+                    "db": self.db,
+                    "sources": [
+                        {"name": "s1", "path": r1, "profile": "generic"}
+                    ],
+                },
+                f,
+            )
+        mkb.build(config=cfg)
+        os.makedirs(r2)
+        with open(cfg, "w") as f:
+            json.dump(
+                {
+                    "db": self.db,
+                    "sources": [
+                        {"name": "s1", "path": r2, "profile": "generic"}
+                    ],
+                },
+                f,
+            )
+        mkb.sync(config=cfg)
+        con = sqlite3.connect(self.db)
+        stored = con.execute(
+            "SELECT root FROM sources WHERE name='s1'"
+        ).fetchone()[0]
+        con.close()
+        self.assertEqual(stored, os.path.realpath(r2))
+
+    def test_agent_docs_uppercase_extensions(self):
+        repo = os.path.join(self.tmp, "repo")
+        os.makedirs(os.path.join(repo, ".cursor", "rules"), exist_ok=True)
+        os.makedirs(os.path.join(repo, "docs"), exist_ok=True)
+        self._write(".cursor/rules/UPPER.MDC", "## Up\n\nupper\n", base=repo)
+        self._write("docs/guide.MD", "## G\n\nguide\n", base=repo)
+        mkb.build(repo, self.db, "agent-docs")
+        con = sqlite3.connect(self.db)
+        paths = {r[0] for r in con.execute("SELECT path FROM docs")}
+        con.close()
+        self.assertIn("docs/guide.MD", paths)
+        self.assertTrue(any(p.endswith("UPPER.MDC") for p in paths))
+
+    def test_include_matches_root_readme_only(self):
+        self.assertTrue(mkb._include_matches("README.md", "README.md"))
+        self.assertFalse(mkb._include_matches("sub/README.md", "README.md"))
+
+    def test_cli_sync_source_empty_rejected(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        self._write("a.md", "## A\n\nhi\n", base=src)
+        r = subprocess.run(
+            [self.py, self.script, "sync", src, self.db, "--profile", "generic", "--source", ""],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--source requires --config", r.stderr)
+
+    def test_build_db_path_validates_suffix(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        self._write("a.md", "## A\n\nhi\n", base=src)
+        with self.assertRaises(mkb.MDKBError):
+            mkb.build(src, os.path.join(self.tmp, "notdb.txt"), "generic")
+
+    def test_load_config_extensions_normalized_in_json(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        cfg = os.path.join(self.tmp, "c.json")
+        with open(cfg, "w") as f:
+            json.dump(
+                {
+                    "db": self.db,
+                    "sources": [
+                        {
+                            "name": "s1",
+                            "path": src,
+                            "profile": "generic",
+                            "extensions": [".MD"],
+                        }
+                    ],
+                },
+                f,
+            )
+        c = mkb.load_config(cfg)
+        self.assertEqual(c.sources[0].extensions, (".md",))
+        self.assertIn('".md"', c.sources[0].config_json)
+
+    def test_frontmatter_adversarial_shapes_no_raise(self):
+        samples = [
+            '---\nglobs: ["unclosed]\n---\n',
+            "---\nglobs: [[a, b]]\n---\n",
+            "---\ndesc: |+\n  hello\n\n---\n",
+            "---\ndesc: >\n  hello\n\n\n\n---\n",
+        ]
+        for txt in samples:
+            meta, _, n = mkb.parse_frontmatter_and_body(txt)
+            self.assertIsInstance(meta, dict)
+            self.assertGreaterEqual(n, 0)
+
+    def test_sort_date_deterministic_with_source_tiebreak(self):
+        s1 = os.path.join(self.tmp, "s1")
+        s2 = os.path.join(self.tmp, "s2")
+        os.makedirs(s1)
+        os.makedirs(s2)
+        self._write("same.md", "## S\n\nshared token\n", base=s1)
+        self._write("same.md", "## S\n\nshared token\n", base=s2)
+        cfg = os.path.join(self.tmp, "c.json")
+        with open(cfg, "w") as f:
+            json.dump(
+                {
+                    "db": self.db,
+                    "sources": [
+                        {
+                            "name": "aaa",
+                            "path": s1,
+                            "profile": "generic",
+                            "date_source": "none",
+                        },
+                        {
+                            "name": "bbb",
+                            "path": s2,
+                            "profile": "generic",
+                            "date_source": "none",
+                        },
+                    ],
+                },
+                f,
+            )
+        mkb.build(config=cfg)
+        con = sqlite3.connect(self.db)
+        con.execute("UPDATE docs SET date='2026-01-01' WHERE path='same.md'")
+        con.commit()
+        con.close()
+        hits = mkb.search(self.db, "shared", sort="date")
+        self.assertEqual([h["source"] for h in hits], ["aaa", "bbb"])
+
+    def test_library_apis_stdout_silent(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        self._write("a.md", "## A\n\nhello world\n", base=src)
+        cfg = os.path.join(self.tmp, "c.json")
+        with open(cfg, "w") as f:
+            json.dump(
+                {
+                    "db": self.db,
+                    "sources": [
+                        {"name": "s1", "path": src, "profile": "generic"}
+                    ],
+                },
+                f,
+            )
+        buf = StringIO()
+        with mock.patch.object(sys, "stdout", buf):
+            mkb.load_config(cfg)
+            mkb.build(config=cfg)
+            mkb.sync(config=cfg)
+            hits = mkb.search(self.db, "hello")
+            sec = mkb.get(self.db, hits[0]["id"])
+            mkb.stats(self.db)
+        self.assertEqual(buf.getvalue(), "")
+        self.assertIsNotNone(sec)
 
 
 if __name__ == "__main__":
