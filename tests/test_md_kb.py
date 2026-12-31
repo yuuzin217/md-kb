@@ -621,7 +621,7 @@ class MDKBTests(unittest.TestCase):
         )
         self.assertEqual([r[0] for r in rows], [1, 2, 3])
         ver = mkb.cli_sql(self.db, "PRAGMA user_version")
-        self.assertEqual(ver[0][0], 1)
+        self.assertEqual(ver[0][0], mkb.SCHEMA_VERSION)
         info = mkb.cli_sql(
             self.db,
             "SELECT name FROM pragma_table_info('docs') ORDER BY cid LIMIT 1",
@@ -656,7 +656,7 @@ class MDKBTests(unittest.TestCase):
         new_db = os.path.join(self.tmp, "nested", "fresh.db")
         mkb.build(root, new_db, "daily")
         mode = os.stat(new_db).st_mode & 0o777
-        self.assertEqual(mode, 0o644)
+        self.assertEqual(mode, 0o600)
         bad_out = os.path.join(self.tmp, "should_not_exist", "x.db")
         with self.assertRaises(mkb.MDKBError):
             mkb.build(root, bad_out, "nope")
@@ -719,7 +719,7 @@ class MDKBTests(unittest.TestCase):
         self._write("2026-12-13.md", "## A\n\nx\n", base_dir=root)
         mkb.build(root, self.db, "daily")
         ver = mkb.cli_sql(self.db, "PRAGMA USER_VERSION")
-        self.assertEqual(ver[0][0], 1)
+        self.assertEqual(ver[0][0], mkb.SCHEMA_VERSION)
         with self.assertRaises(mkb.MDKBError):
             mkb.cli_sql(self.db, "PRAGMA QUERY_ONLY = 0")
 
@@ -820,7 +820,7 @@ class MDKBTests(unittest.TestCase):
         )
         self.assertGreater(n_body, 0)
         self.assertEqual(meta_body.get("other"), "x")
-        self.assertNotIn("- fix bug", str(meta_body.values()))
+        self.assertIn("- fix bug", meta_body.get("body", ""))
 
     def test_frontmatter_tab_bullet_not_fake_key(self):
         """P3-B: ``-\t`` lines are list markers, not ``key:`` pairs."""
