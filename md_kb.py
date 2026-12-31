@@ -127,7 +127,7 @@ def _require_sqlite3(*, as_json: bool = False) -> None:
             "includes sqlite3."
         )
         _emit_error(msg, as_json)
-        sys.exit(1)
+        sys.exit(2)
 
 
 def _readonly_authorizer(
