@@ -657,11 +657,17 @@ class Phase1ReviewFixTests(unittest.TestCase):
 
     def _start_flock_barrier_workers(self, n: int, body: str) -> list[str]:
         lockfile = os.path.join(self.tmp, "sync.lock")
+        ready = os.path.join(self.tmp, "sync.ready")
         open(lockfile, "w").close()
+        open(ready, "w").close()
         script = (
             f"""
 import fcntl, os, sys
 sys.path.insert(0, {str(REPO)!r})
+with open({ready!r}, "a") as _rf:
+    _rf.write("w")
+    _rf.flush()
+    os.fsync(_rf.fileno())
 with open({lockfile!r}, "w") as _lf:
     fcntl.flock(_lf.fileno(), fcntl.LOCK_EX)
 """
@@ -678,6 +684,14 @@ with open({lockfile!r}, "w") as _lf:
             )
             for _ in range(n)
         ]
+        deadline = time.time() + 30.0
+        while os.path.getsize(ready) < n and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertGreaterEqual(
+            os.path.getsize(ready),
+            n,
+            "workers did not reach flock before parent release",
+        )
         fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
         lf.close()
         outs: list[str] = []
@@ -1147,11 +1161,29 @@ print("READ_DONE")
             ("|", 1, "hello\n"),
             (">", 0, "hello\n"),
             (">-", 0, "hello"),
+            (">+", 0, "hello\n"),
+            (">+", 1, "hello\n\n"),
             (">+", 2, "hello\n\n\n"),
+            ("|+", 1, "hello\n\n"),
             ("|+", 2, "hello\n\n\n"),
         ):
             pad = "\n" * blanks
             text = f"---\nk: {chomp}\n  hello\n{pad}---\n"
+            self.assertEqual(
+                mkb.parse_frontmatter_and_body(text)[0]["k"],
+                expected,
+                msg=f"{chomp!r} blanks={blanks}",
+            )
+        for chomp, blanks, expected in (
+            ("|+", 0, ""),
+            (">+", 0, ""),
+            ("|+", 1, "\n"),
+            (">+", 1, "\n"),
+            ("|+", 2, "\n\n"),
+            (">+", 2, "\n\n"),
+        ):
+            pad = "\n" * blanks
+            text = f"---\nk: {chomp}\n{pad}---\n"
             self.assertEqual(
                 mkb.parse_frontmatter_and_body(text)[0]["k"],
                 expected,
@@ -1342,6 +1374,243 @@ print("READ_DONE")
             )
         with self.assertRaises(mkb.MDKBError):
             mkb.load_config(bad)
+
+    def test_frontmatter_single_quote_backslash_and_inline_comment(self):
+        text = "---\nglobs: ['C:\\dir\\', '[x]']\n---\n"
+        self.assertEqual(
+            mkb.parse_frontmatter_and_body(text)[0]["globs"],
+            ["C:\\dir\\", "[x]"],
+        )
+        text2 = "---\nk: 'C:\\dir\\' # comment\n---\n"
+        self.assertEqual(
+            mkb.parse_frontmatter_and_body(text2)[0]["k"],
+            "C:\\dir\\",
+        )
+        text3 = '---\nk: "a\\\\" # comment\n---\n'
+        self.assertEqual(
+            mkb.parse_frontmatter_and_body(text3)[0]["k"],
+            "a\\\\",
+        )
+
+    def _assert_scope_identity(self, out: dict) -> None:
+        self.assertEqual(
+            out["unchanged"] + out["added"] + out["updated"],
+            out["files"],
+        )
+
+    def test_sync_reconcile_identity_concurrent_delete(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        for i in range(10):
+            self._write(f"f{i:02d}.md", f"## H{i}\n\nbody {i}\n", base=src)
+        mkb.build(src, self.db, "generic")
+        for i in range(4):
+            os.remove(os.path.join(src, f"f{i:02d}.md"))
+        orig_plan, fired = mkb._plan_incremental_sync, [False]
+
+        def race_del(*a, **kw):
+            res = orig_plan(*a, **kw)
+            if not fired[0]:
+                fired[0] = True
+                mkb.sync(src, self.db, "generic")
+            return res
+
+        with mock.patch.object(
+            mkb, "_plan_incremental_sync", side_effect=race_del
+        ):
+            out = mkb.sync(src, self.db, "generic")
+        self.assertEqual(
+            (out["unchanged"], out["files"], out["deleted"]),
+            (6, 6, 0),
+        )
+        self._assert_scope_identity(out)
+
+    def test_sync_reconcile_identity_concurrent_update(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        for i in range(5):
+            self._write(f"f{i:02d}.md", f"## H{i}\n\nv1 {i}\n", base=src)
+        mkb.build(src, self.db, "generic")
+        for i in range(3):
+            self._write(f"f{i:02d}.md", f"## H{i}\n\nv2 {i}\n", base=src)
+        orig_plan, fired = mkb._plan_incremental_sync, [False]
+
+        def race_upd(*a, **kw):
+            res = orig_plan(*a, **kw)
+            if not fired[0]:
+                fired[0] = True
+                mkb.sync(src, self.db, "generic")
+            return res
+
+        with mock.patch.object(
+            mkb, "_plan_incremental_sync", side_effect=race_upd
+        ):
+            out = mkb.sync(src, self.db, "generic")
+        self.assertEqual((out["unchanged"], out["files"]), (5, 5))
+        self._assert_scope_identity(out)
+
+    def test_sync_reconcile_identity_after_batch_rollback(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        mkb.build(src, self.db, "generic")
+        for i in range(10):
+            self._write(f"f{i:02d}.md", f"## H{i}\n\nbody\n", base=src)
+        orig_apply, calls, fired = mkb._apply_doc_change, [0], [False]
+
+        def lock_at_5(*a, **kw):
+            calls[0] += 1
+            if calls[0] == 5 and not fired[0]:
+                fired[0] = True
+                raise sqlite3.OperationalError("database is locked")
+            return orig_apply(*a, **kw)
+
+        orig_plan, plan_n = mkb._plan_incremental_sync, [0]
+
+        def plan_hook(*a, **kw):
+            plan_n[0] += 1
+            if plan_n[0] == 2:
+                with mock.patch.object(mkb, "_apply_doc_change", orig_apply), mock.patch.object(
+                    mkb, "_plan_incremental_sync", orig_plan
+                ):
+                    mkb.sync(src, self.db, "generic")
+            return orig_plan(*a, **kw)
+
+        with mock.patch.object(
+            mkb, "_apply_doc_change", side_effect=lock_at_5
+        ), mock.patch.object(
+            mkb, "_plan_incremental_sync", side_effect=plan_hook
+        ):
+            out = mkb.sync(src, self.db, "generic")
+        self.assertEqual((out["unchanged"], out["files"]), (10, 10))
+        self._assert_scope_identity(out)
+
+    def test_config_drift_with_touch_syncs_mtime(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        p = self._write("a.md", "# FixedTitle\n\n## H\n\nbody\n", base=src)
+        cfg = os.path.join(self.tmp, "c.json")
+        with open(cfg, "w") as f:
+            json.dump(
+                {
+                    "db": self.db,
+                    "sources": [
+                        {"name": "s1", "path": src, "profile": "generic"}
+                    ],
+                },
+                f,
+            )
+        mkb.build(config=cfg)
+        st = os.stat(p)
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+        with open(cfg, "w") as f:
+            json.dump(
+                {
+                    "db": self.db,
+                    "sources": [
+                        {
+                            "name": "s1",
+                            "path": src,
+                            "profile": "claude-memory",
+                        }
+                    ],
+                },
+                f,
+            )
+        mkb.sync(config=cfg)
+        con = sqlite3.connect(self.db)
+        db_mtime = con.execute("SELECT mtime_ns FROM docs").fetchone()[0]
+        con.close()
+        self.assertEqual(db_mtime, os.stat(p).st_mtime_ns)
+
+    def test_load_config_rejects_unknown_source_entry_key(self):
+        cfg = os.path.join(self.tmp, "c.json")
+        with open(cfg, "w") as f:
+            json.dump(
+                {
+                    "db": self.db,
+                    "sources": [
+                        {
+                            "name": "s1",
+                            "path": self.tmp,
+                            "profile": "generic",
+                            "unknown_field": True,
+                        }
+                    ],
+                },
+                f,
+            )
+        with self.assertRaises(mkb.MDKBError):
+            mkb.load_config(cfg)
+
+    def test_generic_exclude_tmp_directory(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        self._write("keep.md", "## Keep\n\nyes\n", base=src)
+        tmp_dir = os.path.join(src, "tmp")
+        os.makedirs(tmp_dir)
+        self._write("skip.md", "## Skip\n\nno\n", base=tmp_dir)
+        cfg = os.path.join(self.tmp, "c.json")
+        with open(cfg, "w") as f:
+            json.dump(
+                {
+                    "db": self.db,
+                    "sources": [
+                        {
+                            "name": "s1",
+                            "path": src,
+                            "profile": "generic",
+                            "exclude": ["tmp"],
+                        }
+                    ],
+                },
+                f,
+            )
+        mkb.build(config=cfg)
+        con = sqlite3.connect(self.db)
+        paths = [r[0] for r in con.execute("SELECT path FROM docs").fetchall()]
+        con.close()
+        self.assertEqual(paths, ["keep.md"])
+
+    def test_agent_docs_collects_dot_claude_rules(self):
+        src = os.path.join(self.tmp, "src")
+        rules = os.path.join(src, ".claude", "rules")
+        os.makedirs(rules)
+        self._write("note.md", "## Rule\n\nfrom claude rules\n", base=rules)
+        mkb.build(src, self.db, "agent-docs")
+        con = sqlite3.connect(self.db)
+        paths = [r[0] for r in con.execute("SELECT path FROM docs").fetchall()]
+        con.close()
+        self.assertTrue(
+            any(p.replace("\\", "/").endswith(".claude/rules/note.md") for p in paths)
+        )
+
+    def test_sync_no_write_locked_count_is_mdkberror(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        self._write("a.md", "## A\n\nhello\n", base=src)
+        mkb.build(src, self.db, "generic")
+        locker = sqlite3.connect(self.db, isolation_level=None)
+        orig_ro, call_n = mkb.connect_readonly, [0]
+
+        def lock_after_ro_open(p):
+            c = orig_ro(p)
+            call_n[0] += 1
+            if call_n[0] == 2 and not locker.in_transaction:
+                locker.execute("BEGIN EXCLUSIVE")
+            return c
+
+        try:
+            with mock.patch.object(mkb, "_BUSY_TIMEOUT_MS", 50), mock.patch.object(
+                mkb, "connect_readonly", side_effect=lock_after_ro_open
+            ):
+                with self.assertRaises(mkb.MDKBError):
+                    mkb.sync(src, self.db, "generic")
+        finally:
+            try:
+                locker.execute("ROLLBACK")
+            except sqlite3.OperationalError:
+                pass
+            locker.close()
 
     def test_library_apis_stdout_silent(self):
         src = os.path.join(self.tmp, "src")
