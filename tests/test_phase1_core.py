@@ -2,6 +2,7 @@
 """Phase 1 (core extension) tests per design issue #9 §9."""
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import random
@@ -654,6 +655,38 @@ class Phase1ReviewFixTests(unittest.TestCase):
         hits_like = mkb.search(self.db, "ne")
         self.assertTrue(all("source" in h for h in hits_like))
 
+    def _start_flock_barrier_workers(self, n: int, body: str) -> list[str]:
+        lockfile = os.path.join(self.tmp, "sync.lock")
+        open(lockfile, "w").close()
+        script = (
+            f"""
+import fcntl, os, sys
+sys.path.insert(0, {str(REPO)!r})
+with open({lockfile!r}, "w") as _lf:
+    fcntl.flock(_lf.fileno(), fcntl.LOCK_EX)
+"""
+            + body
+        )
+        lf = open(lockfile, "w")
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        procs = [
+            subprocess.Popen(
+                [self.py, "-c", script],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for _ in range(n)
+        ]
+        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+        lf.close()
+        outs: list[str] = []
+        for p in procs:
+            out, err = p.communicate(timeout=120)
+            self.assertEqual(p.returncode, 0, err)
+            outs.append(out.strip())
+        return outs
+
     def test_parallel_sync_no_integrity_error(self):
         src = os.path.join(self.tmp, "src")
         os.makedirs(src)
@@ -664,38 +697,18 @@ class Phase1ReviewFixTests(unittest.TestCase):
                 f"## H{i}\n\n" + ("word " * 50) + "\n",
                 base=src,
             )
-        go = os.path.join(self.tmp, "go")
-        code = f"""
-import os, sys
-sys.path.insert(0, {str(REPO)!r})
+        body = f"""
 import md_kb as m
-fd = os.open({go!r}, os.O_RDONLY)
-try:
-    select = __import__("select").select
-    while True:
-        r, _, _ = select([fd], [], [], 0.05)
-        if r:
-            break
-finally:
-    os.close(fd)
 try:
     r = m.sync({src!r}, {self.db!r}, "generic")
-    print("OK", r["added"], r["updated"], r["deleted"], r["unchanged"])
+    print("OK", r["added"], r["updated"], r["deleted"], r["unchanged"], r["files"])
 except Exception as e:
     print("ERR", type(e).__name__, e)
 """
-        p1 = subprocess.Popen(
-            [self.py, "-c", code], stdout=subprocess.PIPE, text=True
-        )
-        p2 = subprocess.Popen(
-            [self.py, "-c", code], stdout=subprocess.PIPE, text=True
-        )
-        open(go, "w").close()
-        o1 = p1.communicate(timeout=120)[0].strip()
-        o2 = p2.communicate(timeout=120)[0].strip()
-        for line in (o1, o2):
+        lines = self._start_flock_barrier_workers(2, body)
+        for line in lines:
             self.assertTrue(line.startswith("OK "), line)
-        added_sum = sum(int(line.split()[1]) for line in (o1, o2))
+        added_sum = sum(int(line.split()[1]) for line in lines)
         self.assertEqual(added_sum, 80)
         con = sqlite3.connect(self.db)
         self.assertEqual(con.execute("SELECT COUNT(*) FROM docs").fetchone()[0], 80)
@@ -1033,20 +1046,15 @@ except Exception as e:
         os.makedirs(src)
         self._write("a.md", "## A\n\nparallel keyword\n", base=src)
         mkb.build(src, self.db, "generic")
-        go = os.path.join(self.tmp, "go")
+        self._write("b.md", "## B\n\nparallel keyword two\n", base=src)
+        lockfile = os.path.join(self.tmp, "sync.lock")
+        open(lockfile, "w").close()
         sync_code = f"""
-import os, sys
+import fcntl, os, sys
 sys.path.insert(0, {str(REPO)!r})
 import md_kb as m
-fd = os.open({go!r}, os.O_RDONLY)
-try:
-    select = __import__("select").select
-    while True:
-        r, _, _ = select([fd], [], [], 0.05)
-        if r:
-            break
-finally:
-    os.close(fd)
+with open({lockfile!r}, "w") as _lf:
+    fcntl.flock(_lf.fileno(), fcntl.LOCK_EX)
 m.sync({src!r}, {self.db!r}, "generic")
 print("SYNC_DONE")
 """
@@ -1058,13 +1066,16 @@ for _ in range(30):
     m.search({self.db!r}, "keyword", limit=5)
 print("READ_DONE")
 """
+        lf = open(lockfile, "w")
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         ps = subprocess.Popen(
             [self.py, "-c", sync_code], stdout=subprocess.PIPE, text=True
         )
         pr = subprocess.Popen(
             [self.py, "-c", read_code], stdout=subprocess.PIPE, text=True
         )
-        open(go, "w").close()
+        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+        lf.close()
         out_s = ps.communicate(timeout=60)[0]
         out_r = pr.communicate(timeout=60)[0]
         self.assertIn("SYNC_DONE", out_s)
@@ -1091,6 +1102,246 @@ print("READ_DONE")
             out = mkb.sync(src, self.db, "generic")
         self.assertEqual(out["added"], 65)
         self.assertEqual(out["unchanged"], 0)
+
+    def test_sync_unchanged_independent_of_other_mutations(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        for i in range(10):
+            self._write(f"f{i:02d}.md", f"## H{i}\n\nbody {i}\n", base=src)
+        mkb.build(src, self.db, "generic")
+        for i in range(3):
+            self._write(f"new{i:02d}.md", f"## N{i}\n\nnew {i}\n", base=src)
+        out1 = mkb.sync(src, self.db, "generic")
+        self.assertEqual(
+            (out1["added"], out1["unchanged"], out1["files"]), (3, 10, 13)
+        )
+        for i in range(2):
+            self._write(f"f{i:02d}.md", f"## H{i}\n\nupdated {i}\n", base=src)
+        out2 = mkb.sync(src, self.db, "generic")
+        self.assertEqual(
+            (out2["updated"], out2["unchanged"], out2["files"]), (2, 11, 13)
+        )
+        for i in range(4):
+            os.remove(os.path.join(src, f"f{i:02d}.md"))
+        out3 = mkb.sync(src, self.db, "generic")
+        self.assertEqual(
+            (out3["deleted"], out3["unchanged"], out3["files"]), (4, 9, 9)
+        )
+
+    def test_block_scalar_chomping_matrix(self):
+        text = "---\ndesc: |+\n  hello\n---\n"
+        self.assertEqual(
+            mkb.parse_frontmatter_and_body(text)[0]["desc"], "hello\n"
+        )
+        blanks = "---\ndesc: |+\n\n\n---\n"
+        self.assertEqual(
+            mkb.parse_frontmatter_and_body(blanks)[0]["desc"], "\n\n"
+        )
+        folded = "---\ndesc: >+\n  hello\n\n\n---\n"
+        self.assertEqual(
+            mkb.parse_frontmatter_and_body(folded)[0]["desc"], "hello\n\n\n"
+        )
+        for chomp, blanks, expected in (
+            ("|", 0, "hello\n"),
+            ("|-", 0, "hello"),
+            ("|", 1, "hello\n"),
+            (">", 0, "hello\n"),
+            (">-", 0, "hello"),
+            (">+", 2, "hello\n\n\n"),
+            ("|+", 2, "hello\n\n\n"),
+        ):
+            pad = "\n" * blanks
+            text = f"---\nk: {chomp}\n  hello\n{pad}---\n"
+            self.assertEqual(
+                mkb.parse_frontmatter_and_body(text)[0]["k"],
+                expected,
+                msg=f"{chomp!r} blanks={blanks}",
+            )
+
+    def test_cli_config_empty_string_mutex(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        self._write("a.md", "## A\n\nhello\n", base=src)
+        for cmd in (
+            ["build", src, self.db, "--profile", "generic", "--config", ""],
+            ["sync", src, self.db, "--profile", "generic", "--config", ""],
+        ):
+            r = subprocess.run(
+                [self.py, self.script, *cmd],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+
+    def test_sync_config_optional_missing_keeps_db_rows(self):
+        present = os.path.join(self.tmp, "present")
+        os.makedirs(present)
+        self._write("a.md", "## A\n\nstay\n", base=present)
+        missing = os.path.join(self.tmp, "gone")
+        os.makedirs(missing)
+        cfg = os.path.join(self.tmp, "c.json")
+        with open(cfg, "w") as f:
+            json.dump(
+                {
+                    "db": self.db,
+                    "sources": [
+                        {"name": "p", "path": present, "profile": "generic"},
+                        {
+                            "name": "m",
+                            "path": missing,
+                            "profile": "generic",
+                            "optional": True,
+                        },
+                    ],
+                },
+                f,
+            )
+        mkb.build(config=cfg)
+        shutil.rmtree(missing)
+        out = mkb.sync(config=cfg)
+        self.assertEqual(out["skipped_sources"], [{"name": "m", "reason": "missing_root"}])
+        con = sqlite3.connect(self.db)
+        self.assertEqual(
+            con.execute("SELECT COUNT(*) FROM sources").fetchone()[0], 2
+        )
+
+    def test_sync_unknown_partial_source_errors(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        self._write("a.md", "## A\n\nx\n", base=src)
+        cfg = os.path.join(self.tmp, "c.json")
+        with open(cfg, "w") as f:
+            json.dump(
+                {
+                    "db": self.db,
+                    "sources": [
+                        {"name": "s1", "path": src, "profile": "generic"}
+                    ],
+                },
+                f,
+            )
+        mkb.build(config=cfg)
+        with self.assertRaises(mkb.MDKBError):
+            mkb.sync(config=cfg, source="no_such_source")
+
+    def test_full_sync_prunes_source_removed_from_config(self):
+        s1 = os.path.join(self.tmp, "s1")
+        s2 = os.path.join(self.tmp, "s2")
+        os.makedirs(s1)
+        os.makedirs(s2)
+        self._write("a.md", "## A\n\none\n", base=s1)
+        self._write("b.md", "## B\n\ntwo\n", base=s2)
+        cfg = os.path.join(self.tmp, "c.json")
+        with open(cfg, "w") as f:
+            json.dump(
+                {
+                    "db": self.db,
+                    "sources": [
+                        {"name": "one", "path": s1, "profile": "generic"},
+                        {"name": "two", "path": s2, "profile": "generic"},
+                    ],
+                },
+                f,
+            )
+        mkb.build(config=cfg)
+        with open(cfg, "w") as f:
+            json.dump(
+                {
+                    "db": self.db,
+                    "sources": [
+                        {"name": "one", "path": s1, "profile": "generic"},
+                    ],
+                },
+                f,
+            )
+        mkb.sync(config=cfg)
+        con = sqlite3.connect(self.db)
+        names = {
+            r[0]
+            for r in con.execute("SELECT name FROM sources").fetchall()
+        }
+        docs = con.execute("SELECT source, path FROM docs").fetchall()
+        con.close()
+        self.assertEqual(names, {"one"})
+        self.assertEqual(docs, [("one", "a.md")])
+
+    def test_sync_corrupt_db_non_destructive(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        self._write("a.md", "## A\n\nhello\n", base=src)
+        mkb.build(src, self.db, "generic")
+        con = sqlite3.connect(self.db)
+        con.execute("DROP TABLE docs")
+        con.commit()
+        ver_before = con.execute("PRAGMA user_version").fetchone()[0]
+        con.close()
+        with self.assertRaises(mkb.MDKBError):
+            mkb.sync(src, self.db, "generic")
+        con = sqlite3.connect(self.db)
+        self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], ver_before)
+        con.close()
+
+    def test_search_date_range_excludes_null_dates(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        self._write("2026-02-30.md", "## Bad\n\nx\n", base=src)
+        self._write("2026-03-01-note.md", "## Ok\n\ny\n", base=src)
+        mkb.build(src, self.db, "claude-memory")
+        hits = mkb.search(self.db, "x", date_from="2026-01-01", date_to="2026-12-31")
+        self.assertEqual(len(hits), 0)
+        hits2 = mkb.search(
+            self.db, "y", date_from="2026-03-01", date_to="2026-03-01"
+        )
+        self.assertEqual(len(hits2), 1)
+
+    def test_mdc_bare_filename_title_nonempty(self):
+        src = os.path.join(self.tmp, "src")
+        rules = os.path.join(src, ".cursor", "rules")
+        os.makedirs(rules)
+        self._write(".mdc", "## FromDotMdc\n\nbody\n", base=rules)
+        mkb.build(src, self.db, "agent-docs")
+        con = sqlite3.connect(self.db)
+        title = con.execute("SELECT title FROM docs").fetchone()[0]
+        con.close()
+        self.assertTrue(title)
+        self.assertEqual(title, ".mdc")
+
+    def test_load_config_rejects_bare_string_and_bad_optional(self):
+        bad = os.path.join(self.tmp, "bad.json")
+        with open(bad, "w") as f:
+            json.dump({"db": self.db, "sources": "oops"}, f)
+        with self.assertRaises(mkb.MDKBError):
+            mkb.load_config(bad)
+        with open(bad, "w") as f:
+            json.dump(
+                {
+                    "db": self.db,
+                    "sources": [
+                        {
+                            "name": "s1",
+                            "path": self.tmp,
+                            "profile": "generic",
+                            "optional": "yes",
+                        }
+                    ],
+                },
+                f,
+            )
+        with self.assertRaises(mkb.MDKBError):
+            mkb.load_config(bad)
+        with open(bad, "w") as f:
+            json.dump(
+                {
+                    "db": self.db,
+                    "sources": [
+                        {"name": "dup", "path": self.tmp, "profile": "generic"},
+                        {"name": "dup", "path": self.tmp, "profile": "generic"},
+                    ],
+                },
+                f,
+            )
+        with self.assertRaises(mkb.MDKBError):
+            mkb.load_config(bad)
 
     def test_library_apis_stdout_silent(self):
         src = os.path.join(self.tmp, "src")
