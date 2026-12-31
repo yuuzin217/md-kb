@@ -726,7 +726,10 @@ def _strip_inline_yaml_comment(value: str) -> str:
     while i < len(value):
         ch = value[i]
         if in_s:
-            if ch == in_s and (i == 0 or value[i - 1] != "\\"):
+            if ch == in_s:
+                if in_s == '"' and _fm_char_is_escaped(value, i):
+                    i += 1
+                    continue
                 in_s = None
             i += 1
             continue
@@ -755,7 +758,10 @@ def _flow_array_has_unquoted_brackets(inner: str) -> bool:
     while i < len(inner):
         ch = inner[i]
         if in_s:
-            if ch == in_s and not _fm_char_is_escaped(inner, i):
+            if ch == in_s:
+                if in_s == '"' and _fm_char_is_escaped(inner, i):
+                    i += 1
+                    continue
                 in_s = None
             i += 1
             continue
@@ -778,7 +784,10 @@ def _split_flow_array_items(inner: str) -> list[str] | None:
         ch = inner[i]
         if in_s:
             buf.append(ch)
-            if ch == in_s and not _fm_char_is_escaped(inner, i):
+            if ch == in_s:
+                if in_s == '"' and _fm_char_is_escaped(inner, i):
+                    i += 1
+                    continue
                 in_s = None
             i += 1
             continue
@@ -1810,6 +1819,13 @@ def _reconcile_sync_op(
             if force_reparse:
                 if _reconcile_meta_differs(con, row["id"], parsed):
                     return ("upd", sname, rel, (row["id"], parsed), True)
+                if row["mtime_ns"] != mtime_ns or row["size"] != size:
+                    return (
+                        "mtime",
+                        sname,
+                        rel,
+                        (row["id"], (mtime_ns, size)),
+                    )
                 return None
             if row["mtime_ns"] != mtime_ns or row["size"] != size:
                 return (
@@ -1823,18 +1839,25 @@ def _reconcile_sync_op(
     if op == "upd":
         doc_id, parsed = payload
         row = con.execute(
-            "SELECT id, sha256 FROM docs WHERE source=? AND path=?",
+            "SELECT id, sha256, mtime_ns, size FROM docs WHERE source=? AND path=?",
             (sname, rel),
         ).fetchone()
         if row is None:
             return ("add", sname, rel, parsed)
         digest = parsed[-1]
         if row["sha256"] == digest:
+            mtime_ns, size = parsed[-3], parsed[-2]
             if force_reparse:
                 if _reconcile_meta_differs(con, row["id"], parsed):
                     return ("upd", sname, rel, (row["id"], parsed), True)
+                if row["mtime_ns"] != mtime_ns or row["size"] != size:
+                    return (
+                        "mtime",
+                        sname,
+                        rel,
+                        (row["id"], (mtime_ns, size)),
+                    )
                 return None
-            mtime_ns, size = parsed[-3], parsed[-2]
             return (
                 "mtime",
                 sname,
@@ -2033,19 +2056,19 @@ def _incremental_sync(
             if not write_needed:
                 try:
                     ro = connect_readonly(dbpath)
+                    try:
+                        files_total = ro.execute(
+                            "SELECT COUNT(*) FROM docs"
+                        ).fetchone()[0]
+                        secs_total = ro.execute(
+                            "SELECT COUNT(*) FROM sections"
+                        ).fetchone()[0]
+                    finally:
+                        ro.close()
                 except sqlite3.OperationalError as e:
                     if "locked" in str(e).lower() and attempt < 2:
                         continue
                     raise _sync_busy_error(e) from e
-                try:
-                    files_total = ro.execute(
-                        "SELECT COUNT(*) FROM docs"
-                    ).fetchone()[0]
-                    secs_total = ro.execute(
-                        "SELECT COUNT(*) FROM sections"
-                    ).fetchone()[0]
-                finally:
-                    ro.close()
                 elapsed_ms = int((time.perf_counter() - t0) * 1000)
                 return {
                     "db": dbpath,
@@ -2147,7 +2170,16 @@ def _incremental_sync(
                             )
                             if fixed is not None:
                                 reconciled_batch.append(fixed)
-                            elif (sname, rel) not in session_modified_keys:
+                                if (
+                                    fixed[0] == "mtime"
+                                    and kind in ("add", "upd")
+                                    and (sname, rel) not in session_modified_keys
+                                ):
+                                    attempt_reconcile_unchanged += 1
+                            elif (
+                                kind != "del"
+                                and (sname, rel) not in session_modified_keys
+                            ):
                                 attempt_reconcile_unchanged += 1
                         batch_added = batch_updated = batch_deleted = 0
                         batch_touched: set[tuple[str, str]] = set()
@@ -2165,8 +2197,6 @@ def _incremental_sync(
                             batch_added += ba
                             batch_updated += bu
                             batch_deleted += bd
-                            if ba or bu or bd:
-                                session_modified_keys.add((sname, rel))
                         is_last = i + SYNC_BATCH_SIZE >= len(pending_ops)
                         if is_last:
                             upsert_names = (
@@ -2193,6 +2223,7 @@ def _incremental_sync(
                         ).fetchone()[0]
                         con.execute("COMMIT")
                         txn_open = False
+                        session_modified_keys |= batch_touched
                         session_added += batch_added
                         session_updated += batch_updated
                         session_deleted += batch_deleted
