@@ -252,7 +252,7 @@ class MDKBTests(unittest.TestCase):
             text=True,
             env=env,
         )
-        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.returncode, 2)
         self.assertIn("sqlite3", r.stderr.lower())
         self.assertNotIn("Traceback", r.stderr)
 
