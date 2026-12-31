@@ -8,6 +8,8 @@ Keep **Markdown as the source of truth**; the database is a **derived search ind
 - **FTS5 trigram** tokenizer for Japanese substring search (short tokens fall back to `LIKE`)
 - **`daily`** profile for daily logs (`YYYY-MM-DD.md`, `##` sections)
 - **`generic`** profile for arbitrary `.md` trees with optional YAML frontmatter
+- **`claude-memory`** / **`agent-docs`** presets for Claude memory folders and repo rules/docs (`.md` / `.mdc`)
+- Multi-source **`md-kb.json`** config, incremental **`sync`**, and SQLite schema v2 (`PRAGMA user_version = 2`)
 
 Bundled docs: [`docs/skill/SKILL.md`](docs/skill/SKILL.md) (agent skill) and [`docs/agents-rule.md`](docs/agents-rule.md) (sample cross-reference rule for `AGENTS.md`).
 
@@ -19,7 +21,7 @@ Bundled docs: [`docs/skill/SKILL.md`](docs/skill/SKILL.md) (agent skill) and [`d
 - SQLite with **FTS5** and the **trigram** tokenizer (checked at startup)
 - Verified on **Linux** and **macOS**; **Windows** is untested
 
-`build` only supports **full rebuild** (no incremental updates yet).
+**`sync`** applies incremental updates; **`build`** performs a full atomic rebuild (existing v2 DB file mode is preserved on overwrite).
 
 ## Install or run
 
@@ -86,7 +88,7 @@ kb.stats("daily.db")
 
 ## Schema
 
-Two tables: `docs` (`id`, `path`, `title`, `date`, `meta` as JSON text) and `sections` (`id`, `doc_id`, `title`, `start_line`, `end_line`, `body`), plus an FTS5 trigram index over section title and body. Query them with the `sql` subcommand.
+`PRAGMA user_version = 2`: `sources` (multi-source roots), `docs` (`source`, `path`, `title`, `date`, `meta`, `mtime_ns`, `size`, `sha256`), `sections` (`id` AUTOINCREMENT, `doc_id`, …), and FTS5 `sections_fts` (trigram). Query with the `sql` subcommand.
 
 ## Tests
 
