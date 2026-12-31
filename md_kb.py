@@ -99,6 +99,10 @@ class MDKBError(Exception):
     """Operational error (schema mismatch, missing FTS, invalid input, etc.)."""
 
 
+class CLIUsageError(MDKBError):
+    """CLI argument mutual exclusion (design §5.3 → exit 2)."""
+
+
 def _emit_error(message: str, as_json: bool) -> None:
     if as_json:
         sys.stderr.write(json.dumps({"error": message}, ensure_ascii=False) + "\n")
@@ -127,7 +131,7 @@ def _require_sqlite3(*, as_json: bool = False) -> None:
             "includes sqlite3."
         )
         _emit_error(msg, as_json)
-        sys.exit(2)
+        sys.exit(1)
 
 
 def _readonly_authorizer(
@@ -275,7 +279,7 @@ def _include_matches(rel_path: str, pattern: str) -> bool:
     rel_path = rel_path.replace("\\", "/")
     if "/" in pattern or any(c in pattern for c in "*?[]"):
         return _glob_path_match(pattern, rel_path, casefold=True)
-    return rel_path == pattern
+    return rel_path.casefold() == pattern.casefold()
 
 
 def _extension_matches(name: str, extensions: list[str]) -> bool:
@@ -579,12 +583,15 @@ def load_config(config_path: str) -> Config:
     return Config(db=db_path, sources=tuple(sources))
 
 
+_BUSY_TIMEOUT_MS = 5000
+
+
 def _connect_rw(dbpath: str) -> sqlite3.Connection:
     _require_sqlite3()
     _check_fts_trigram()
     con = sqlite3.connect(dbpath, isolation_level=None)
+    con.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
     con.execute("PRAGMA journal_mode = DELETE")
-    con.execute("PRAGMA busy_timeout = 5000")
     con.execute("PRAGMA foreign_keys = ON")
     con.row_factory = sqlite3.Row
     return con
@@ -733,6 +740,26 @@ def _strip_inline_yaml_comment(value: str) -> str:
     return value
 
 
+def _flow_array_has_unquoted_brackets(inner: str) -> bool:
+    in_s: str | None = None
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if in_s:
+            if ch == in_s and (i == 0 or inner[i - 1] != "\\"):
+                in_s = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_s = ch
+            i += 1
+            continue
+        if ch in "[]":
+            return True
+        i += 1
+    return False
+
+
 def _split_flow_array_items(inner: str) -> list[str] | None:
     items: list[str] = []
     buf: list[str] = []
@@ -774,7 +801,7 @@ def _parse_flow_array_scalar(value: str) -> Any:
     inner = v[1:-1].strip()
     if inner == "":
         return []
-    if "[" in inner or "]" in inner:
+    if _flow_array_has_unquoted_brackets(inner):
         return v
     parts = _split_flow_array_items(inner)
     if parts is None:
@@ -877,6 +904,15 @@ def _read_block_scalar(
                 cur.append(ln.rstrip())
         flush_cur()
         text = "\n".join(parts)
+        if chomp == "+":
+            trailing = 0
+            for _, ln in reversed(content_lines):
+                if ln == "":
+                    trailing += 1
+                else:
+                    break
+            if trailing:
+                text += "\n" * trailing
     else:
         plain = [ln for _, ln in content_lines]
         text = "\n".join(plain)
@@ -887,7 +923,7 @@ def _read_block_scalar(
             else:
                 break
         if chomp == "+" and trailing_blanks:
-            text += "\n" * trailing_blanks
+            text += "\n"
         elif chomp != "+" and plain and plain[-1] == "":
             while text.endswith("\n\n"):
                 text = text[:-1]
@@ -895,7 +931,12 @@ def _read_block_scalar(
     if ch == "-":
         text = text.rstrip("\n")
     elif ch == "+":
-        if text and not text.endswith("\n") and any(ln for _, ln in content_lines if ln):
+        if (
+            fold
+            and text
+            and not text.endswith("\n")
+            and any(ln for _, ln in content_lines if ln)
+        ):
             text += "\n"
     else:
         if not text.strip():
@@ -1659,7 +1700,17 @@ def _file_stat_only(path: str) -> tuple[int, int]:
     return st.st_mtime_ns, st.st_size
 
 
-SyncOp = tuple[str, str, str, Any]
+SyncOp = tuple[str, str, str, Any] | tuple[str, str, str, Any, bool]
+
+
+def _unpack_sync_op(op: SyncOp) -> tuple[str, str, str, Any, bool]:
+    if len(op) >= 5:
+        return op[0], op[1], op[2], op[3], bool(op[4])
+    return op[0], op[1], op[2], op[3], False
+
+
+def _sync_busy_error(e: sqlite3.OperationalError) -> MDKBError:
+    return MDKBError(f"Database busy during sync: {e}")
 
 
 def _diff_one_file_for_sync(
@@ -1684,6 +1735,7 @@ def _diff_one_file_for_sync(
                 src.name,
                 rel,
                 (doc_row["id"], _parse_file_to_doc(path, src.root, src)),
+                True,
             )
         )
         return ops, 0
@@ -1719,6 +1771,8 @@ def _reconcile_sync_op(
     sname: str,
     rel: str,
     payload: Any,
+    *,
+    force_reparse: bool = False,
 ) -> SyncOp | None:
     if op == "add":
         row = con.execute(
@@ -1731,6 +1785,8 @@ def _reconcile_sync_op(
         digest = parsed[-1]
         mtime_ns, size = parsed[-3], parsed[-2]
         if row["sha256"] == digest:
+            if force_reparse:
+                return ("upd", sname, rel, (row["id"], parsed), True)
             if row["mtime_ns"] != mtime_ns or row["size"] != size:
                 return (
                     "mtime",
@@ -1750,6 +1806,8 @@ def _reconcile_sync_op(
             return ("add", sname, rel, parsed)
         digest = parsed[-1]
         if row["sha256"] == digest:
+            if force_reparse:
+                return ("upd", sname, rel, (row["id"], parsed), True)
             mtime_ns, size = parsed[-3], parsed[-2]
             return (
                 "mtime",
@@ -1776,17 +1834,8 @@ def _plan_incremental_sync(
     checksum: bool,
     full_config: Config | None,
     prune_removed_sources: bool,
-) -> tuple[
-    list[SyncOp],
-    int,
-    list[str],
-    set[str],
-    int,
-    int,
-    int,
-]:
+) -> tuple[list[SyncOp], int, list[str], set[str]]:
     unchanged = 0
-    added = updated = deleted = 0
     pending: list[SyncOp] = []
     sources_meta_dirty: set[str] = set()
     stale: list[str] = []
@@ -1843,27 +1892,76 @@ def _plan_incremental_sync(
                             pending.append(
                                 ("del", src.name, rel, doc_row["id"])
                             )
-                            deleted += 1
                         continue
                     unchanged += u
                     for op in ops:
                         pending.append(op)
-                        if op[0] == "add":
-                            added += 1
-                        elif op[0] == "upd":
-                            updated += 1
                 for doc_row in db_docs.values():
                     pending.append(
                         ("del", src.name, doc_row["path"], doc_row["id"])
                     )
-                    deleted += 1
             except MDKBError:
                 raise
         for name in stale:
             pending.append(("drop_src", name, "", None))
     finally:
         con.close()
-    return pending, unchanged, stale, sources_meta_dirty, added, updated, deleted
+    return pending, unchanged, stale, sources_meta_dirty
+
+
+def _sync_result_counts(
+    plan_unchanged: int,
+    pending_ops: list[SyncOp],
+    content_touched: set[tuple[str, str]],
+) -> int:
+    pending_keys: set[tuple[str, str]] = set()
+    for packed in pending_ops:
+        kind, sname, rel, _payload, _force = _unpack_sync_op(packed)
+        if kind in ("add", "upd", "del", "mtime"):
+            pending_keys.add((sname, rel))
+    overlap = sum(1 for key in content_touched if key not in pending_keys)
+    return max(0, plan_unchanged - overlap)
+
+
+def _apply_packed_sync_op(
+    con: sqlite3.Connection,
+    op: SyncOp,
+    content_sources: set[str],
+    content_touched: set[tuple[str, str]],
+) -> tuple[int, int, int]:
+    """Apply one reconciled op; return (add, upd, del) deltas."""
+    kind, sname, rel, payload, _force = _unpack_sync_op(op)
+    added = updated = deleted = 0
+    if kind == "add":
+        _apply_doc_change(con, sname, rel, payload, doc_id=None)
+        added = 1
+        content_touched.add((sname, rel))
+        content_sources.add(sname)
+    elif kind == "upd":
+        doc_id, parsed = payload
+        try:
+            _apply_doc_change(con, sname, rel, parsed, doc_id=doc_id)
+        except MDKBError as exc:
+            if "doc disappeared" not in str(exc):
+                raise
+            _apply_doc_change(con, sname, rel, parsed, doc_id=None)
+        updated = 1
+        content_touched.add((sname, rel))
+        content_sources.add(sname)
+    elif kind == "mtime":
+        doc_id, mt = payload
+        _apply_doc_change(
+            con, sname, rel, None, doc_id=doc_id, mtime_only=mt
+        )
+    elif kind == "del":
+        _delete_doc_cascade(con, payload)
+        deleted = 1
+        content_touched.add((sname, rel))
+        content_sources.add(sname)
+    elif kind == "drop_src":
+        _drop_source_cascade(con, sname)
+        content_sources.add(sname)
+    return added, updated, deleted
 
 
 def _incremental_sync(
@@ -1887,25 +1985,34 @@ def _incremental_sync(
     if not active:
         raise MDKBError("No available sources to sync")
 
+    session_added = session_updated = session_deleted = 0
+    content_touched: set[tuple[str, str]] = set()
     con: sqlite3.Connection | None = None
     try:
         for attempt in range(3):
-            (
-                pending_ops,
-                unchanged,
-                _stale,
-                sources_meta_dirty,
-                added,
-                updated,
-                deleted,
-            ) = _plan_incremental_sync(
-                dbpath,
-                active,
-                checksum=checksum,
-                full_config=full_config,
-                prune_removed_sources=prune_removed_sources,
-            )
+            try:
+                (
+                    pending_ops,
+                    plan_unchanged,
+                    _stale,
+                    sources_meta_dirty,
+                ) = _plan_incremental_sync(
+                    dbpath,
+                    active,
+                    checksum=checksum,
+                    full_config=full_config,
+                    prune_removed_sources=prune_removed_sources,
+                )
+            except sqlite3.OperationalError as e:
+                if "locked" in str(e).lower() and attempt < 2:
+                    continue
+                raise _sync_busy_error(e) from e
+
             write_needed = bool(pending_ops) or bool(sources_meta_dirty)
+            unchanged_out = _sync_result_counts(
+                plan_unchanged, pending_ops, content_touched
+            )
+
             if not write_needed:
                 ro = connect_readonly(dbpath)
                 try:
@@ -1923,10 +2030,10 @@ def _incremental_sync(
                     "mode": "incremental",
                     "scope_sources": [s.name for s in active],
                     "skipped_sources": skipped,
-                    "added": 0,
-                    "updated": 0,
-                    "deleted": 0,
-                    "unchanged": unchanged,
+                    "added": session_added,
+                    "updated": session_updated,
+                    "deleted": session_deleted,
+                    "unchanged": unchanged_out,
                     "files": files_total,
                     "sections": secs_total,
                     "elapsed_ms": elapsed_ms,
@@ -1938,16 +2045,15 @@ def _incremental_sync(
                     con.close()
                 except Exception:
                     pass
-            con = _connect_rw(dbpath)
             try:
-                reconciled: list[SyncOp] = []
-                for op, sname, rel, payload in pending_ops:
-                    fixed = _reconcile_sync_op(con, op, sname, rel, payload)
-                    if fixed is not None:
-                        reconciled.append(fixed)
-                pending_ops = reconciled
+                con = _connect_rw(dbpath)
+            except sqlite3.OperationalError as e:
+                if "locked" in str(e).lower() and attempt < 2:
+                    continue
+                raise _sync_busy_error(e) from e
 
-                changed_sources: set[str] = set()
+            try:
+                content_sources: set[str] = set()
                 ts = datetime.now(timezone.utc).strftime(
                     "%Y-%m-%dT%H:%M:%SZ"
                 )
@@ -1970,11 +2076,10 @@ def _incremental_sync(
                         if "locked" in str(e).lower() and attempt < 2:
                             batch_failed = True
                         else:
-                            raise MDKBError(
-                                f"Database busy during sync: {e}"
-                            ) from e
+                            raise _sync_busy_error(e) from e
                     except Exception:
-                        con.execute("ROLLBACK")
+                        if meta_txn:
+                            con.execute("ROLLBACK")
                         raise
                     if batch_failed:
                         continue
@@ -1990,10 +2095,10 @@ def _incremental_sync(
                         "mode": "incremental",
                         "scope_sources": [s.name for s in active],
                         "skipped_sources": skipped,
-                        "added": added,
-                        "updated": updated,
-                        "deleted": deleted,
-                        "unchanged": unchanged,
+                        "added": session_added,
+                        "updated": session_updated,
+                        "deleted": session_deleted,
+                        "unchanged": unchanged_out,
                         "files": files_total,
                         "sections": secs_total,
                         "elapsed_ms": elapsed_ms,
@@ -2005,42 +2110,47 @@ def _incremental_sync(
                     try:
                         con.execute("BEGIN IMMEDIATE")
                         txn_open = True
-                        for op, sname, rel, payload in batch:
-                            if op == "add":
-                                _apply_doc_change(
-                                    con, sname, rel, payload, doc_id=None
-                                )
-                                changed_sources.add(sname)
-                            elif op == "upd":
-                                doc_id, parsed = payload
-                                _apply_doc_change(
-                                    con, sname, rel, parsed, doc_id=doc_id
-                                )
-                                changed_sources.add(sname)
-                            elif op == "mtime":
-                                doc_id, mt = payload
-                                _apply_doc_change(
-                                    con,
-                                    sname,
-                                    rel,
-                                    None,
-                                    doc_id=doc_id,
-                                    mtime_only=mt,
-                                )
-                                changed_sources.add(sname)
-                            elif op == "del":
-                                _delete_doc_cascade(con, payload)
-                                changed_sources.add(sname)
-                            elif op == "drop_src":
-                                _drop_source_cascade(con, sname)
+                        reconciled_batch: list[SyncOp] = []
+                        for raw in batch:
+                            kind, sname, rel, payload, force = _unpack_sync_op(
+                                raw
+                            )
+                            fixed = _reconcile_sync_op(
+                                con,
+                                kind,
+                                sname,
+                                rel,
+                                payload,
+                                force_reparse=force,
+                            )
+                            if fixed is not None:
+                                reconciled_batch.append(fixed)
+                        batch_added = batch_updated = batch_deleted = 0
+                        batch_touched: set[tuple[str, str]] = set()
+                        batch_content_sources: set[str] = set()
+                        for packed in reconciled_batch:
+                            ba, bu, bd = _apply_packed_sync_op(
+                                con,
+                                packed,
+                                batch_content_sources,
+                                batch_touched,
+                            )
+                            batch_added += ba
+                            batch_updated += bu
+                            batch_deleted += bd
                         is_last = i + SYNC_BATCH_SIZE >= len(pending_ops)
                         if is_last:
-                            upsert_names = changed_sources | sources_meta_dirty
+                            upsert_names = (
+                                content_sources
+                                | batch_content_sources
+                                | sources_meta_dirty
+                            )
                             for src in active:
                                 if src.name in upsert_names:
                                     lu = (
                                         ts
-                                        if src.name in changed_sources
+                                        if src.name
+                                        in (content_sources | batch_content_sources)
                                         else None
                                     )
                                     _upsert_source_row(
@@ -2048,28 +2158,36 @@ def _incremental_sync(
                                     )
                         con.execute("COMMIT")
                         txn_open = False
+                        session_added += batch_added
+                        session_updated += batch_updated
+                        session_deleted += batch_deleted
+                        content_touched |= batch_touched
+                        content_sources |= batch_content_sources
                     except sqlite3.OperationalError as e:
                         if txn_open:
                             con.execute("ROLLBACK")
                         if "locked" in str(e).lower() and attempt < 2:
                             batch_failed = True
                             break
-                        raise MDKBError(
-                            f"Database busy during sync: {e}"
-                        ) from e
-                    except sqlite3.IntegrityError:
+                        raise _sync_busy_error(e) from e
+                    except sqlite3.IntegrityError as e:
                         if txn_open:
                             con.execute("ROLLBACK")
                         if attempt < 2:
                             batch_failed = True
                             break
-                        raise
+                        raise MDKBError(
+                            f"Database conflict during sync: {e}"
+                        ) from e
                     except Exception:
                         if txn_open:
                             con.execute("ROLLBACK")
                         raise
                 if batch_failed:
                     continue
+                unchanged_out = _sync_result_counts(
+                    plan_unchanged, [], content_touched
+                )
                 files_total = con.execute(
                     "SELECT COUNT(*) FROM docs"
                 ).fetchone()[0]
@@ -2082,10 +2200,10 @@ def _incremental_sync(
                     "mode": "incremental",
                     "scope_sources": [s.name for s in active],
                     "skipped_sources": skipped,
-                    "added": added,
-                    "updated": updated,
-                    "deleted": deleted,
-                    "unchanged": unchanged,
+                    "added": session_added,
+                    "updated": session_updated,
+                    "deleted": session_deleted,
+                    "unchanged": unchanged_out,
                     "files": files_total,
                     "sections": secs_total,
                     "elapsed_ms": elapsed_ms,
@@ -2551,13 +2669,13 @@ def _dispatch_cli_command(args: argparse.Namespace) -> None:
     if args.command == "build":
         if args.config:
             if args.src or args.db or args.profile:
-                raise MDKBError(
+                raise CLIUsageError(
                     "Use either --config or (src, db, --profile), not both"
                 )
             out = build(config=args.config)
         else:
             if not args.src or not args.db or not args.profile:
-                raise MDKBError(
+                raise CLIUsageError(
                     "build requires src, db, and --profile (or --config)"
                 )
             out = build(args.src, args.db, args.profile)
@@ -2571,7 +2689,7 @@ def _dispatch_cli_command(args: argparse.Namespace) -> None:
     elif args.command == "sync":
         if args.config:
             if args.src or args.db or args.profile:
-                raise MDKBError(
+                raise CLIUsageError(
                     "Use either --config or (src, db, --profile), not both"
                 )
             out = sync(
@@ -2581,11 +2699,11 @@ def _dispatch_cli_command(args: argparse.Namespace) -> None:
             )
         else:
             if not args.src or not args.db or not args.profile:
-                raise MDKBError(
+                raise CLIUsageError(
                     "sync requires src, db, and --profile (or --config)"
                 )
             if args.source is not None:
-                raise MDKBError("--source requires --config")
+                raise CLIUsageError("--source requires --config")
             out = sync(
                 args.src,
                 args.db,
@@ -2693,9 +2811,12 @@ def main(argv: list[str] | None = None) -> None:
         _main_impl(argv, json_argv)
     except SystemExit:
         raise
-    except MDKBError as e:
+    except CLIUsageError as e:
         _emit_error(str(e), json_argv)
         raise SystemExit(2) from e
+    except MDKBError as e:
+        _emit_error(str(e), json_argv)
+        raise SystemExit(1) from e
     except sqlite3.Error as e:
         _emit_error(f"SQLite error: {e}", json_argv)
         raise SystemExit(1) from e
