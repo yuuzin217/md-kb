@@ -13,16 +13,19 @@ Index Markdown folders into a SQLite FTS5 (trigram) knowledge base for agent wor
 
 ## Workflow
 
-1. Pick profile: **`daily`** for `YYYY-MM-DD.md` in one folder; **`generic`** for recursive `.md` with optional frontmatter (`meta` on `docs`, one row per file).
-2. **`build`** — full rebuild only; source folder is read-only. Output DB is atomically replaced.
+1. Pick profile: **`daily`** (`YYYY-MM-DD.md` in one folder); **`generic`** (recursive `.md`); **`claude-memory`**; **`agent-docs`** (rules/docs `.md`/`.mdc`). Multi-source: JSON config + `build --config` / `sync --config`.
+2. **`build`** — full atomic rebuild; **`sync`** — incremental update after the first index. Source trees are read-only. DB path is replaced or updated atomically where applicable.
 3. **`stats`** — file/section counts, date range (daily), frontmatter keys (generic).
 4. Answer questions: **`search`** → pick `id` → **`get`**. Use **`sql`** for aggregates; typical columns are **`docs`**: `id`, `path`, `title`, `date`, `meta` and **`sections`**: `id`, `doc_id`, `title`, `start_line`, `end_line`, `body` (plus `json_extract(meta, '$.key')` on `docs`).
-5. After Markdown changes, run **`build`** again.
+5. After Markdown changes, run **`sync`** (or **`build`** for a full rebuild).
 
 ## Commands
 
 ```bash
-md-kb build <src> <db> --profile daily|generic [--json]
+md-kb build <src> <db> --profile daily|generic|claude-memory|agent-docs [--json]
+md-kb sync <src> <db> --profile ... [--checksum] [--json]
+md-kb build --config md-kb.json
+md-kb sync --config md-kb.json [--source NAME] [--checksum]
 md-kb stats <db> [--json]
 md-kb search <db> <terms...> [--limit N] [--sort rank|date] [--raw] [--json]
 md-kb get <db> <section_id> [--json]
