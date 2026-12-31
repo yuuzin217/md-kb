@@ -220,11 +220,17 @@ def _posix_rel_path(folder: str, path: str) -> str:
     return rel.replace(os.sep, "/")
 
 
-def _segment_glob_match(pattern: str, segment: str) -> bool:
+def _segment_glob_match(
+    pattern: str, segment: str, *, casefold: bool = False
+) -> bool:
+    if casefold:
+        return fnmatch.fnmatch(segment.lower(), pattern.lower())
     return fnmatch.fnmatchcase(segment, pattern)
 
 
-def _glob_path_match(pattern: str, rel_path: str) -> bool:
+def _glob_path_match(
+    pattern: str, rel_path: str, *, casefold: bool = False
+) -> bool:
     pattern = pattern.replace("\\", "/").strip("/")
     rel_path = rel_path.replace("\\", "/").strip("/")
     if pattern == "**":
@@ -245,7 +251,7 @@ def _glob_path_match(pattern: str, rel_path: str) -> bool:
             return False
         if not tp:
             return False
-        if not _segment_glob_match(head, tp[0]):
+        if not _segment_glob_match(head, tp[0], casefold=casefold):
             return False
         return match_rest(pp_rest, tp[1:])
 
@@ -268,8 +274,8 @@ def _include_matches(rel_path: str, pattern: str) -> bool:
     pattern = pattern.replace("\\", "/")
     rel_path = rel_path.replace("\\", "/")
     if "/" in pattern or any(c in pattern for c in "*?[]"):
-        return _glob_path_match(pattern, rel_path)
-    return rel_path == pattern or rel_path.endswith("/" + pattern) or rel_path.split("/")[-1] == pattern
+        return _glob_path_match(pattern, rel_path, casefold=True)
+    return rel_path == pattern
 
 
 def _extension_matches(name: str, extensions: list[str]) -> bool:
@@ -355,11 +361,14 @@ def _validate_search_date(label: str, value: str | None) -> str | None:
     return value
 
 
-def _expand_user_path(path: str, base_dir: str) -> str:
+def _expand_user_path(path: str, base_dir: str, *, resolve: bool = True) -> str:
     path = os.path.expanduser(path)
     if not os.path.isabs(path):
         path = os.path.join(base_dir, path)
-    return os.path.realpath(path)
+    path = os.path.normpath(path)
+    if resolve:
+        return os.path.realpath(path)
+    return path
 
 
 def _validate_db_path(dbpath: str) -> None:
@@ -475,7 +484,7 @@ def load_config(config_path: str) -> Config:
         raise MDKBError("Config 'db' must be a non-empty string")
     if not isinstance(sources_raw, list) or not sources_raw:
         raise MDKBError("Config 'sources' must be a non-empty list")
-    db_path = _expand_user_path(db_raw.strip(), base_dir)
+    db_path = _expand_user_path(db_raw.strip(), base_dir, resolve=False)
     _validate_db_path(db_path)
     sources: list[SourceConfig] = []
     names_seen: set[str] = set()
@@ -527,6 +536,9 @@ def load_config(config_path: str) -> Config:
             if not e.startswith(".") or len(e) < 2:
                 raise MDKBError(f"sources[{i}] invalid extension: {ext!r}")
             norm_ext.append(e)
+        cfg_dict_for_json = _source_config_json_dict(item, profile)
+        if "extensions" in cfg_dict_for_json:
+            cfg_dict_for_json["extensions"] = norm_ext
         include_hidden = tuple(item.get("include_hidden", defaults["include_hidden"]))
         exclude = tuple(item.get("exclude", defaults["exclude"]))
         include_val = item.get("include", defaults["include"])
@@ -536,8 +548,9 @@ def load_config(config_path: str) -> Config:
         else:
             include_tuple = tuple(include_val)
         root = _expand_user_path(path_raw.strip(), base_dir)
-        cfg_dict = _source_config_json_dict(item, profile)
-        cfg_json = json.dumps(cfg_dict, sort_keys=True, ensure_ascii=False)
+        cfg_json = json.dumps(
+            cfg_dict_for_json, sort_keys=True, ensure_ascii=False
+        )
         sources.append(
             SourceConfig(
                 name=name,
@@ -590,9 +603,16 @@ def _read_user_version(dbpath: str) -> int | None:
         raise MDKBError(f"Cannot read database: {dbpath}: {e}") from e
     con = sqlite3.connect(dbpath)
     try:
+        con.execute("PRAGMA busy_timeout = 5000")
         row = con.execute("PRAGMA user_version").fetchone()
         return int(row[0]) if row else 0
+    except sqlite3.OperationalError as e:
+        if "locked" in str(e).lower():
+            raise MDKBError(f"Database busy: {dbpath}: {e}") from e
+        raise MDKBError(f"Database is corrupt: {dbpath}: {e}") from e
     except sqlite3.DatabaseError as e:
+        if "locked" in str(e).lower():
+            raise MDKBError(f"Database busy: {dbpath}: {e}") from e
         raise MDKBError(f"Database is corrupt: {dbpath}: {e}") from e
     finally:
         con.close()
@@ -754,9 +774,11 @@ def _parse_flow_array_scalar(value: str) -> Any:
     inner = v[1:-1].strip()
     if inner == "":
         return []
+    if "[" in inner or "]" in inner:
+        return v
     parts = _split_flow_array_items(inner)
     if parts is None:
-        return _parse_scalar(value)
+        return v
     return [_parse_scalar(p) for p in parts]
 
 
@@ -764,8 +786,9 @@ def _parse_scalar(value: str) -> Any:
     v = _strip_inline_yaml_comment(value.strip())
     if v.startswith("[") and v.endswith("]"):
         parsed = _parse_flow_array_scalar(v)
-        if parsed is not v:
+        if isinstance(parsed, list):
             return parsed
+        return parsed
     if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
         inner = v[1:-1]
         if v[0] not in inner:
@@ -811,7 +834,7 @@ def _read_block_scalar(
     chomp: str | None,
 ) -> tuple[str, int]:
     indent: int | None = None
-    content_lines: list[str] = []
+    content_lines: list[tuple[int, str]] = []
     j = start
     while j < close_idx:
         line = lines[j]
@@ -819,7 +842,7 @@ def _read_block_scalar(
             break
         if not line.strip():
             if content_lines:
-                content_lines.append("")
+                content_lines.append((0, ""))
             j += 1
             continue
         ind = _fm_leading_indent(line)
@@ -829,38 +852,56 @@ def _read_block_scalar(
             indent = ind
         if ind < indent:
             break
-        content_lines.append(line[indent:])
+        rel_ind = ind - indent
+        content_lines.append((rel_ind, line[indent:]))
         j += 1
     fold = style == ">"
     if fold:
-        paragraphs: list[str] = []
+        parts: list[str] = []
         cur: list[str] = []
-        for ln in content_lines:
+
+        def flush_cur() -> None:
+            nonlocal cur
+            if cur:
+                parts.append(" ".join(cur))
+                cur = []
+
+        for rel_ind, ln in content_lines:
             if ln == "":
-                if cur:
-                    paragraphs.append(" ".join(cur))
-                    cur = []
-                paragraphs.append("")
+                flush_cur()
+                parts.append("")
+            elif rel_ind > 0:
+                flush_cur()
+                parts.append(ln)
             else:
-                cur.append(ln.strip())
-        if cur:
-            paragraphs.append(" ".join(cur))
-        text = "\n".join(paragraphs)
+                cur.append(ln.rstrip())
+        flush_cur()
+        text = "\n".join(parts)
     else:
-        text = "\n".join(content_lines)
-        if content_lines and content_lines[-1] == "" and chomp != "+":
+        plain = [ln for _, ln in content_lines]
+        text = "\n".join(plain)
+        trailing_blanks = 0
+        for ln in reversed(plain):
+            if ln == "":
+                trailing_blanks += 1
+            else:
+                break
+        if chomp == "+" and trailing_blanks:
+            text += "\n" * trailing_blanks
+        elif chomp != "+" and plain and plain[-1] == "":
             while text.endswith("\n\n"):
                 text = text[:-1]
     ch = chomp or ""
     if ch == "-":
         text = text.rstrip("\n")
-    elif ch != "+":
-        if text and not text.endswith("\n") and any(content_lines):
+    elif ch == "+":
+        if text and not text.endswith("\n") and any(ln for _, ln in content_lines if ln):
             text += "\n"
+    else:
         if not text.strip():
             text = ""
-        elif text.endswith("\n\n"):
-            text = text[:-1]
+        else:
+            text = text.rstrip("\n") + "\n"
     return text, j
 
 
@@ -1142,7 +1183,12 @@ def _read_file_with_stat(
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise MDKBError(f"Not a regular file: {path}")
-        data = os.read(fd, st.st_size)
+        data = b""
+        while len(data) < st.st_size:
+            chunk = os.read(fd, st.st_size - len(data))
+            if not chunk:
+                break
+            data += chunk
         real = os.path.realpath(path)
         root_real = os.path.realpath(source_root)
         try:
@@ -1477,7 +1523,9 @@ def _resolve_build_args(
     if not os.path.isdir(folder):
         raise MDKBError(f"Source folder not found: {folder}")
     sc = _source_from_profile_dict("", folder, profile)
-    return os.path.abspath(db), [sc], []
+    db_out = os.path.abspath(db)
+    _validate_db_path(db_out)
+    return db_out, [sc], []
 
 
 def build(
@@ -1604,6 +1652,220 @@ def _drop_source_cascade(con: sqlite3.Connection, name: str) -> None:
     con.execute("DELETE FROM sources WHERE name=?", (name,))
 
 
+def _file_stat_only(path: str) -> tuple[int, int]:
+    st = os.stat(path, follow_symlinks=False)
+    if not stat.S_ISREG(st.st_mode):
+        raise MDKBError(f"Not a regular file: {path}")
+    return st.st_mtime_ns, st.st_size
+
+
+SyncOp = tuple[str, str, str, Any]
+
+
+def _diff_one_file_for_sync(
+    path: str,
+    rel: str,
+    src: SourceConfig,
+    doc_row: sqlite3.Row | None,
+    *,
+    force_reparse: bool,
+    checksum: bool,
+) -> tuple[list[SyncOp], int]:
+    ops: list[SyncOp] = []
+    if doc_row is None:
+        ops.append(
+            ("add", src.name, rel, _parse_file_to_doc(path, src.root, src))
+        )
+        return ops, 0
+    if force_reparse:
+        ops.append(
+            (
+                "upd",
+                src.name,
+                rel,
+                (doc_row["id"], _parse_file_to_doc(path, src.root, src)),
+            )
+        )
+        return ops, 0
+    mtime_ns, size = _file_stat_only(path)
+    if doc_row["mtime_ns"] == mtime_ns and doc_row["size"] == size:
+        if checksum:
+            parsed = _parse_file_to_doc(path, src.root, src)
+            if doc_row["sha256"] != parsed[-1]:
+                ops.append(("upd", src.name, rel, (doc_row["id"], parsed)))
+            else:
+                return [], 1
+        else:
+            return [], 1
+        return ops, 0
+    parsed = _parse_file_to_doc(path, src.root, src)
+    if doc_row["sha256"] == parsed[-1]:
+        ops.append(
+            (
+                "mtime",
+                src.name,
+                rel,
+                (doc_row["id"], (mtime_ns, size)),
+            )
+        )
+        return ops, 1
+    ops.append(("upd", src.name, rel, (doc_row["id"], parsed)))
+    return ops, 0
+
+
+def _reconcile_sync_op(
+    con: sqlite3.Connection,
+    op: str,
+    sname: str,
+    rel: str,
+    payload: Any,
+) -> SyncOp | None:
+    if op == "add":
+        row = con.execute(
+            "SELECT id, sha256, mtime_ns, size FROM docs WHERE source=? AND path=?",
+            (sname, rel),
+        ).fetchone()
+        if row is None:
+            return (op, sname, rel, payload)
+        parsed = payload
+        digest = parsed[-1]
+        mtime_ns, size = parsed[-3], parsed[-2]
+        if row["sha256"] == digest:
+            if row["mtime_ns"] != mtime_ns or row["size"] != size:
+                return (
+                    "mtime",
+                    sname,
+                    rel,
+                    (row["id"], (mtime_ns, size)),
+                )
+            return None
+        return ("upd", sname, rel, (row["id"], parsed))
+    if op == "upd":
+        doc_id, parsed = payload
+        row = con.execute(
+            "SELECT id, sha256 FROM docs WHERE source=? AND path=?",
+            (sname, rel),
+        ).fetchone()
+        if row is None:
+            return ("add", sname, rel, parsed)
+        digest = parsed[-1]
+        if row["sha256"] == digest:
+            mtime_ns, size = parsed[-3], parsed[-2]
+            return (
+                "mtime",
+                sname,
+                rel,
+                (row["id"], (mtime_ns, size)),
+            )
+        return ("upd", sname, rel, (row["id"], parsed))
+    if op == "del":
+        row = con.execute(
+            "SELECT id FROM docs WHERE source=? AND path=?",
+            (sname, rel),
+        ).fetchone()
+        if row is None:
+            return None
+        return ("del", sname, rel, row["id"])
+    return (op, sname, rel, payload)
+
+
+def _plan_incremental_sync(
+    dbpath: str,
+    active: list[SourceConfig],
+    *,
+    checksum: bool,
+    full_config: Config | None,
+    prune_removed_sources: bool,
+) -> tuple[
+    list[SyncOp],
+    int,
+    list[str],
+    set[str],
+    int,
+    int,
+    int,
+]:
+    unchanged = 0
+    added = updated = deleted = 0
+    pending: list[SyncOp] = []
+    sources_meta_dirty: set[str] = set()
+    stale: list[str] = []
+    con = connect_readonly(dbpath)
+    try:
+        if prune_removed_sources and full_config is not None:
+            allowed = {s.name for s in full_config.sources}
+            for row in con.execute("SELECT name FROM sources").fetchall():
+                if row["name"] not in allowed:
+                    stale.append(row["name"])
+        for src in active:
+            row = con.execute(
+                "SELECT name, config_json, root FROM sources WHERE name=?",
+                (src.name,),
+            ).fetchone()
+            force_reparse = row is None or row["config_json"] != src.config_json
+            if row is not None and os.path.realpath(row["root"]) != src.root:
+                force_reparse = True
+            if (
+                row is None
+                or row["config_json"] != src.config_json
+                or (
+                    row is not None
+                    and os.path.realpath(row["root"]) != src.root
+                )
+            ):
+                sources_meta_dirty.add(src.name)
+            db_docs = {
+                r["path"]: r
+                for r in con.execute(
+                    "SELECT id, path, mtime_ns, size, sha256 FROM docs "
+                    "WHERE source=?",
+                    (src.name,),
+                ).fetchall()
+            }
+            try:
+                for path in _collect_files_for_source(src):
+                    if src.profile == "daily":
+                        rel = os.path.basename(path)
+                    else:
+                        rel = _posix_rel_path(src.root, path)
+                    doc_row = db_docs.pop(rel, None)
+                    try:
+                        ops, u = _diff_one_file_for_sync(
+                            path,
+                            rel,
+                            src,
+                            doc_row,
+                            force_reparse=force_reparse,
+                            checksum=checksum,
+                        )
+                    except FileNotFoundError:
+                        if doc_row is not None:
+                            pending.append(
+                                ("del", src.name, rel, doc_row["id"])
+                            )
+                            deleted += 1
+                        continue
+                    unchanged += u
+                    for op in ops:
+                        pending.append(op)
+                        if op[0] == "add":
+                            added += 1
+                        elif op[0] == "upd":
+                            updated += 1
+                for doc_row in db_docs.values():
+                    pending.append(
+                        ("del", src.name, doc_row["path"], doc_row["id"])
+                    )
+                    deleted += 1
+            except MDKBError:
+                raise
+        for name in stale:
+            pending.append(("drop_src", name, "", None))
+    finally:
+        con.close()
+    return pending, unchanged, stale, sources_meta_dirty, added, updated, deleted
+
+
 def _incremental_sync(
     dbpath: str,
     scope_sources: list[SourceConfig],
@@ -1625,186 +1887,216 @@ def _incremental_sync(
     if not active:
         raise MDKBError("No available sources to sync")
 
-    pre_read_by_source: dict[str, dict[str, Any]] = {}
-    for src in active:
-        pre_read: dict[str, Any] = {}
-        for path in _collect_files_for_source(src):
-            if src.profile == "daily":
-                rel = os.path.basename(path)
-            else:
-                rel = _posix_rel_path(src.root, path)
+    con: sqlite3.Connection | None = None
+    try:
+        for attempt in range(3):
+            (
+                pending_ops,
+                unchanged,
+                _stale,
+                sources_meta_dirty,
+                added,
+                updated,
+                deleted,
+            ) = _plan_incremental_sync(
+                dbpath,
+                active,
+                checksum=checksum,
+                full_config=full_config,
+                prune_removed_sources=prune_removed_sources,
+            )
+            write_needed = bool(pending_ops) or bool(sources_meta_dirty)
+            if not write_needed:
+                ro = connect_readonly(dbpath)
+                try:
+                    files_total = ro.execute(
+                        "SELECT COUNT(*) FROM docs"
+                    ).fetchone()[0]
+                    secs_total = ro.execute(
+                        "SELECT COUNT(*) FROM sections"
+                    ).fetchone()[0]
+                finally:
+                    ro.close()
+                elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                return {
+                    "db": dbpath,
+                    "mode": "incremental",
+                    "scope_sources": [s.name for s in active],
+                    "skipped_sources": skipped,
+                    "added": 0,
+                    "updated": 0,
+                    "deleted": 0,
+                    "unchanged": unchanged,
+                    "files": files_total,
+                    "sections": secs_total,
+                    "elapsed_ms": elapsed_ms,
+                    "bytes": os.path.getsize(dbpath),
+                }
+
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+            con = _connect_rw(dbpath)
             try:
-                pre_read[rel] = _parse_file_to_doc(path, src.root, src)
-            except FileNotFoundError:
-                continue
-        pre_read_by_source[src.name] = pre_read
+                reconciled: list[SyncOp] = []
+                for op, sname, rel, payload in pending_ops:
+                    fixed = _reconcile_sync_op(con, op, sname, rel, payload)
+                    if fixed is not None:
+                        reconciled.append(fixed)
+                pending_ops = reconciled
 
-    con = _connect_rw(dbpath)
-    added = updated = deleted = unchanged = 0
-    pending_ops: list[tuple[str, str, str, Any]] = []
-    sources_meta_dirty = False
-    src_rows = _source_rows_for_scope(con, [s.name for s in active])
-    stale_source_names: list[str] = []
-    if prune_removed_sources and full_config is not None:
-        allowed = {s.name for s in full_config.sources}
-        for row in con.execute("SELECT name FROM sources").fetchall():
-            if row["name"] not in allowed:
-                stale_source_names.append(row["name"])
-
-    for src in active:
-        row = src_rows.get(src.name)
-        force_reparse = row is None or row["config_json"] != src.config_json
-        if row is not None and os.path.realpath(row["root"]) != src.root:
-            force_reparse = True
-        if row is None or row["config_json"] != src.config_json:
-            sources_meta_dirty = True
-        db_docs = {
-            r["path"]: r
-            for r in con.execute(
-                "SELECT id, path, mtime_ns, size, sha256 FROM docs WHERE source=?",
-                (src.name,),
-            ).fetchall()
-        }
-        for rel, parsed in pre_read_by_source[src.name].items():
-            _, _, _, _, _, mtime_ns, size, digest = parsed
-            doc_row = db_docs.pop(rel, None)
-            if doc_row is None:
-                pending_ops.append(("add", src.name, rel, parsed))
-                added += 1
-                continue
-            if force_reparse:
-                pending_ops.append(
-                    ("upd", src.name, rel, (doc_row["id"], parsed))
+                changed_sources: set[str] = set()
+                ts = datetime.now(timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
                 )
-                updated += 1
-                continue
-            if checksum:
-                if doc_row["sha256"] != digest:
-                    pending_ops.append(
-                        ("upd", src.name, rel, (doc_row["id"], parsed))
-                    )
-                    updated += 1
-                elif doc_row["mtime_ns"] != mtime_ns or doc_row["size"] != size:
-                    pending_ops.append(
-                        (
-                            "mtime",
-                            src.name,
-                            rel,
-                            (doc_row["id"], (mtime_ns, size)),
-                        )
-                    )
-                else:
-                    unchanged += 1
-                continue
-            if doc_row["sha256"] != digest:
-                pending_ops.append(
-                    ("upd", src.name, rel, (doc_row["id"], parsed))
-                )
-                updated += 1
-            elif doc_row["mtime_ns"] != mtime_ns or doc_row["size"] != size:
-                pending_ops.append(
-                    (
-                        "mtime",
-                        src.name,
-                        rel,
-                        (doc_row["id"], (mtime_ns, size)),
-                    )
-                )
-            else:
-                unchanged += 1
-        for doc_row in db_docs.values():
-            pending_ops.append(("del", src.name, doc_row["path"], doc_row["id"]))
-            deleted += 1
-    for name in stale_source_names:
-        pending_ops.append(("drop_src", name, "", None))
-
-    write_needed = bool(pending_ops) or sources_meta_dirty
-    if not write_needed:
-        files_total = con.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
-        secs_total = con.execute("SELECT COUNT(*) FROM sections").fetchone()[0]
-        con.close()
-        elapsed_ms = int((time.perf_counter() - t0) * 1000)
-        return {
-            "db": dbpath,
-            "mode": "incremental",
-            "scope_sources": [s.name for s in active],
-            "skipped_sources": skipped,
-            "added": 0,
-            "updated": 0,
-            "deleted": 0,
-            "unchanged": unchanged,
-            "files": files_total,
-            "sections": secs_total,
-            "elapsed_ms": elapsed_ms,
-            "bytes": os.path.getsize(dbpath),
-        }
-
-    for attempt in range(3):
-        con.execute("BEGIN IMMEDIATE")
-        try:
-            for i in range(0, max(len(pending_ops), 1), SYNC_BATCH_SIZE):
-                batch = pending_ops[i : i + SYNC_BATCH_SIZE]
-                for op, sname, rel, payload in batch:
-                    if op == "add":
-                        _apply_doc_change(con, sname, rel, payload, doc_id=None)
-                    elif op == "upd":
-                        doc_id, parsed = payload
-                        _apply_doc_change(
-                            con, sname, rel, parsed, doc_id=doc_id
-                        )
-                    elif op == "mtime":
-                        doc_id, mt = payload
-                        _apply_doc_change(
-                            con, sname, rel, None, doc_id=doc_id, mtime_only=mt
-                        )
-                    elif op == "del":
-                        _delete_doc_cascade(con, payload)
-                    elif op == "drop_src":
-                        _drop_source_cascade(con, sname)
-                if i + SYNC_BATCH_SIZE >= len(pending_ops):
-                    ts = datetime.now(timezone.utc).strftime(
-                        "%Y-%m-%dT%H:%M:%SZ"
-                    )
-                    for src in active:
-                        _upsert_source_row(con, src, last_updated_at=ts)
-            con.execute("COMMIT")
-            break
-        except sqlite3.OperationalError as e:
-            con.execute("ROLLBACK")
-            if "locked" in str(e).lower() and attempt < 2:
-                for src in active:
-                    pre_read_by_source[src.name] = {}
-                    for path in _collect_files_for_source(src):
-                        if src.profile == "daily":
-                            rel = os.path.basename(path)
+                batch_failed = False
+                if not pending_ops and sources_meta_dirty:
+                    meta_txn = False
+                    try:
+                        con.execute("BEGIN IMMEDIATE")
+                        meta_txn = True
+                        for src in active:
+                            if src.name in sources_meta_dirty:
+                                _upsert_source_row(
+                                    con, src, last_updated_at=None
+                                )
+                        con.execute("COMMIT")
+                        meta_txn = False
+                    except sqlite3.OperationalError as e:
+                        if meta_txn:
+                            con.execute("ROLLBACK")
+                        if "locked" in str(e).lower() and attempt < 2:
+                            batch_failed = True
                         else:
-                            rel = _posix_rel_path(src.root, path)
-                        try:
-                            pre_read_by_source[src.name][rel] = _parse_file_to_doc(
-                                path, src.root, src
-                            )
-                        except FileNotFoundError:
-                            pass
-                continue
-            raise MDKBError(f"Database busy during sync: {e}") from e
-    files_total = con.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
-    secs_total = con.execute("SELECT COUNT(*) FROM sections").fetchone()[0]
-    con.close()
-    elapsed_ms = int((time.perf_counter() - t0) * 1000)
-    return {
-        "db": dbpath,
-        "mode": "incremental",
-        "scope_sources": [s.name for s in active],
-        "skipped_sources": skipped,
-        "added": added,
-        "updated": updated,
-        "deleted": deleted,
-        "unchanged": unchanged,
-        "files": files_total,
-        "sections": secs_total,
-        "elapsed_ms": elapsed_ms,
-        "bytes": os.path.getsize(dbpath),
-    }
+                            raise MDKBError(
+                                f"Database busy during sync: {e}"
+                            ) from e
+                    except Exception:
+                        con.execute("ROLLBACK")
+                        raise
+                    if batch_failed:
+                        continue
+                    files_total = con.execute(
+                        "SELECT COUNT(*) FROM docs"
+                    ).fetchone()[0]
+                    secs_total = con.execute(
+                        "SELECT COUNT(*) FROM sections"
+                    ).fetchone()[0]
+                    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                    return {
+                        "db": dbpath,
+                        "mode": "incremental",
+                        "scope_sources": [s.name for s in active],
+                        "skipped_sources": skipped,
+                        "added": added,
+                        "updated": updated,
+                        "deleted": deleted,
+                        "unchanged": unchanged,
+                        "files": files_total,
+                        "sections": secs_total,
+                        "elapsed_ms": elapsed_ms,
+                        "bytes": os.path.getsize(dbpath),
+                    }
+                for i in range(0, len(pending_ops), SYNC_BATCH_SIZE):
+                    batch = pending_ops[i : i + SYNC_BATCH_SIZE]
+                    txn_open = False
+                    try:
+                        con.execute("BEGIN IMMEDIATE")
+                        txn_open = True
+                        for op, sname, rel, payload in batch:
+                            if op == "add":
+                                _apply_doc_change(
+                                    con, sname, rel, payload, doc_id=None
+                                )
+                                changed_sources.add(sname)
+                            elif op == "upd":
+                                doc_id, parsed = payload
+                                _apply_doc_change(
+                                    con, sname, rel, parsed, doc_id=doc_id
+                                )
+                                changed_sources.add(sname)
+                            elif op == "mtime":
+                                doc_id, mt = payload
+                                _apply_doc_change(
+                                    con,
+                                    sname,
+                                    rel,
+                                    None,
+                                    doc_id=doc_id,
+                                    mtime_only=mt,
+                                )
+                                changed_sources.add(sname)
+                            elif op == "del":
+                                _delete_doc_cascade(con, payload)
+                                changed_sources.add(sname)
+                            elif op == "drop_src":
+                                _drop_source_cascade(con, sname)
+                        is_last = i + SYNC_BATCH_SIZE >= len(pending_ops)
+                        if is_last:
+                            upsert_names = changed_sources | sources_meta_dirty
+                            for src in active:
+                                if src.name in upsert_names:
+                                    lu = (
+                                        ts
+                                        if src.name in changed_sources
+                                        else None
+                                    )
+                                    _upsert_source_row(
+                                        con, src, last_updated_at=lu
+                                    )
+                        con.execute("COMMIT")
+                        txn_open = False
+                    except sqlite3.OperationalError as e:
+                        if txn_open:
+                            con.execute("ROLLBACK")
+                        if "locked" in str(e).lower() and attempt < 2:
+                            batch_failed = True
+                            break
+                        raise MDKBError(
+                            f"Database busy during sync: {e}"
+                        ) from e
+                    except sqlite3.IntegrityError:
+                        if txn_open:
+                            con.execute("ROLLBACK")
+                        if attempt < 2:
+                            batch_failed = True
+                            break
+                        raise
+                    except Exception:
+                        if txn_open:
+                            con.execute("ROLLBACK")
+                        raise
+                if batch_failed:
+                    continue
+                files_total = con.execute(
+                    "SELECT COUNT(*) FROM docs"
+                ).fetchone()[0]
+                secs_total = con.execute(
+                    "SELECT COUNT(*) FROM sections"
+                ).fetchone()[0]
+                elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                return {
+                    "db": dbpath,
+                    "mode": "incremental",
+                    "scope_sources": [s.name for s in active],
+                    "skipped_sources": skipped,
+                    "added": added,
+                    "updated": updated,
+                    "deleted": deleted,
+                    "unchanged": unchanged,
+                    "files": files_total,
+                    "sections": secs_total,
+                    "elapsed_ms": elapsed_ms,
+                    "bytes": os.path.getsize(dbpath),
+                }
+            except MDKBError:
+                raise
+        raise MDKBError("Database busy during sync (retries exhausted)")
+    finally:
+        if con is not None:
+            con.close()
 
 
 def sync(
@@ -1822,7 +2114,9 @@ def sync(
     )
     ver = _read_user_version(dbpath) if os.path.isfile(dbpath) else None
     if ver is None:
-        return build(src=src, db=dbpath, profile=profile, config=config)
+        if config is not None:
+            return build(config=config)
+        return build(src, db, profile)
     if ver == 1:
         sources_for_build = scope_list if cfg is None else list(cfg.sources)
         active_b: list[SourceConfig] = []
@@ -1928,7 +2222,6 @@ def search(
     extra_where, extra_params = _search_filters_sql(
         source=source, date_from=date_from, date_to=date_to
     )
-    include_source_field = source is not None and source != ""
     con = connect_readonly(db)
     try:
         try:
@@ -1942,15 +2235,13 @@ def search(
                     sort,
                     extra_where,
                     extra_params,
-                    include_source_field,
                 )
             match = query if raw else _fts_phrase_and_match(query)
             order = _order_clause(sort, fts=True)
-            src_col = ", d.source" if include_source_field else ""
             sql = f"""
                 SELECT s.id, d.date, d.path, s.title, s.start_line, s.end_line,
                        snippet(sections_fts, 1, '<<', '>>', '…', {SNIPPET_TOKENS}) AS snip,
-                       s.body{src_col}
+                       s.body, d.source
                 FROM sections_fts f
                 JOIN sections s ON s.id = f.rowid
                 JOIN docs d ON d.id = s.doc_id
@@ -1959,10 +2250,7 @@ def search(
                 LIMIT ?
             """
             rows = con.execute(sql, (match, *extra_params, limit)).fetchall()
-            return [
-                _row_to_hit(r, include_source=include_source_field)
-                for r in rows
-            ]
+            return [_row_to_hit(r) for r in rows]
         except sqlite3.Error as e:
             raise MDKBError(f"SQLite error: {e}") from e
     finally:
@@ -1986,7 +2274,6 @@ def _search_like(
     sort: str,
     extra_where: str,
     extra_params: list[Any],
-    include_source_field: bool,
 ) -> list[dict[str, Any]]:
     terms = _query_terms(query)
     if not terms:
@@ -2002,10 +2289,9 @@ def _search_like(
         params.extend([pattern, pattern])
     where = " AND ".join(clauses)
     order = _order_clause(sort, fts=False)
-    src_col = ", d.source" if include_source_field else ""
     sql = f"""
         SELECT s.id, d.date, d.path, s.title, s.start_line, s.end_line,
-               NULL AS snip, s.body{src_col}
+               NULL AS snip, s.body, d.source
         FROM sections s
         JOIN docs d ON d.id = s.doc_id
         WHERE {where}{extra_where}
@@ -2015,19 +2301,12 @@ def _search_like(
     params.extend(extra_params)
     params.append(limit)
     rows = con.execute(sql, params).fetchall()
-    return [
-        _row_to_hit(
-            r, like_terms=terms, include_source=include_source_field
-        )
-        for r in rows
-    ]
+    return [_row_to_hit(r, like_terms=terms) for r in rows]
 
 
 def _row_to_hit(
     row: sqlite3.Row,
     like_terms: list[str] | None = None,
-    *,
-    include_source: bool = False,
 ) -> dict[str, Any]:
     body = row["body"] or ""
     snip = (row["snip"] or "").replace("\n", " ")
@@ -2051,8 +2330,9 @@ def _row_to_hit(
         "end_line": row["end_line"],
         "snippet": snip.strip(),
     }
-    if include_source:
-        hit["source"] = row["source"]
+    src_name = row["source"] if "source" in row.keys() else ""
+    if src_name:
+        hit["source"] = src_name
     return hit
 
 
@@ -2304,7 +2584,7 @@ def _dispatch_cli_command(args: argparse.Namespace) -> None:
                 raise MDKBError(
                     "sync requires src, db, and --profile (or --config)"
                 )
-            if args.source:
+            if args.source is not None:
                 raise MDKBError("--source requires --config")
             out = sync(
                 args.src,
@@ -2374,9 +2654,10 @@ def _dispatch_cli_command(args: argparse.Namespace) -> None:
         if as_json:
             print(json.dumps(out, ensure_ascii=False))
         else:
+            src_pfx = f"[{out['source']}] " if out.get("source") else ""
             print(
-                f"# {_plain_date_prefix(out['date'])}{out['title']} | {out['path']}:"
-                f"L{out['start_line']}-L{out['end_line']}\n"
+                f"# {src_pfx}{_plain_date_prefix(out['date'])}{out['title']} | "
+                f"{out['path']}:L{out['start_line']}-L{out['end_line']}\n"
             )
             print(out["body"])
     elif args.command == "sql":
@@ -2414,7 +2695,7 @@ def main(argv: list[str] | None = None) -> None:
         raise
     except MDKBError as e:
         _emit_error(str(e), json_argv)
-        raise SystemExit(1) from e
+        raise SystemExit(2) from e
     except sqlite3.Error as e:
         _emit_error(f"SQLite error: {e}", json_argv)
         raise SystemExit(1) from e
