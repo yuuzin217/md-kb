@@ -194,7 +194,7 @@ def connect_readonly(dbpath: str) -> sqlite3.Connection:
     _require_sqlite3()
     _check_fts_trigram()
     con = sqlite3.connect(_db_uri_readonly(dbpath), uri=True)
-    con.execute("PRAGMA busy_timeout = 5000")
+    con.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
     con.row_factory = sqlite3.Row
     con.set_authorizer(_readonly_authorizer)
     try:
@@ -610,7 +610,7 @@ def _read_user_version(dbpath: str) -> int | None:
         raise MDKBError(f"Cannot read database: {dbpath}: {e}") from e
     con = sqlite3.connect(dbpath)
     try:
-        con.execute("PRAGMA busy_timeout = 5000")
+        con.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
         row = con.execute("PRAGMA user_version").fetchone()
         return int(row[0]) if row else 0
     except sqlite3.OperationalError as e:
@@ -740,13 +740,22 @@ def _strip_inline_yaml_comment(value: str) -> str:
     return value
 
 
+def _fm_char_is_escaped(s: str, i: int) -> bool:
+    bs = 0
+    j = i - 1
+    while j >= 0 and s[j] == "\\":
+        bs += 1
+        j -= 1
+    return bs % 2 == 1
+
+
 def _flow_array_has_unquoted_brackets(inner: str) -> bool:
     in_s: str | None = None
     i = 0
     while i < len(inner):
         ch = inner[i]
         if in_s:
-            if ch == in_s and (i == 0 or inner[i - 1] != "\\"):
+            if ch == in_s and not _fm_char_is_escaped(inner, i):
                 in_s = None
             i += 1
             continue
@@ -769,11 +778,8 @@ def _split_flow_array_items(inner: str) -> list[str] | None:
         ch = inner[i]
         if in_s:
             buf.append(ch)
-            if ch == in_s and (not buf or buf[-2:] != ["\\", in_s]):
-                if len(buf) >= 2 and buf[-2] == "\\":
-                    pass
-                else:
-                    in_s = None
+            if ch == in_s and not _fm_char_is_escaped(inner, i):
+                in_s = None
             i += 1
             continue
         if ch in ('"', "'"):
@@ -868,7 +874,7 @@ def _read_block_scalar(
         if line.strip("\r\n").strip() == "---":
             break
         if not line.strip():
-            if content_lines:
+            if content_lines or chomp == "+":
                 content_lines.append((0, ""))
             j += 1
             continue
@@ -904,7 +910,7 @@ def _read_block_scalar(
                 cur.append(ln.rstrip())
         flush_cur()
         text = "\n".join(parts)
-        if chomp == "+":
+        if chomp == "+" and content_lines:
             trailing = 0
             for _, ln in reversed(content_lines):
                 if ln == "":
@@ -912,7 +918,7 @@ def _read_block_scalar(
                 else:
                     break
             if trailing:
-                text += "\n" * trailing
+                text += "\n"
     else:
         plain = [ln for _, ln in content_lines]
         text = "\n".join(plain)
@@ -931,13 +937,11 @@ def _read_block_scalar(
     if ch == "-":
         text = text.rstrip("\n")
     elif ch == "+":
-        if (
-            fold
-            and text
-            and not text.endswith("\n")
-            and any(ln for _, ln in content_lines if ln)
-        ):
-            text += "\n"
+        if text and not text.endswith("\n"):
+            if fold and any(ln for _, ln in content_lines if ln):
+                text += "\n"
+            elif not fold:
+                text += "\n"
     else:
         if not text.strip():
             text = ""
@@ -1710,7 +1714,9 @@ def _unpack_sync_op(op: SyncOp) -> tuple[str, str, str, Any, bool]:
 
 
 def _sync_busy_error(e: sqlite3.OperationalError) -> MDKBError:
-    return MDKBError(f"Database busy during sync: {e}")
+    if "locked" in str(e).lower():
+        return MDKBError(f"Database busy during sync: {e}")
+    return MDKBError(str(e))
 
 
 def _diff_one_file_for_sync(
@@ -1724,9 +1730,11 @@ def _diff_one_file_for_sync(
 ) -> tuple[list[SyncOp], int]:
     ops: list[SyncOp] = []
     if doc_row is None:
-        ops.append(
-            ("add", src.name, rel, _parse_file_to_doc(path, src.root, src))
-        )
+        parsed = _parse_file_to_doc(path, src.root, src)
+        if force_reparse:
+            ops.append(("add", src.name, rel, parsed, True))
+        else:
+            ops.append(("add", src.name, rel, parsed))
         return ops, 0
     if force_reparse:
         ops.append(
@@ -1765,6 +1773,20 @@ def _diff_one_file_for_sync(
     return ops, 0
 
 
+def _reconcile_meta_differs(
+    con: sqlite3.Connection,
+    doc_id: int,
+    parsed: tuple[Any, ...],
+) -> bool:
+    row = con.execute(
+        "SELECT title, date FROM docs WHERE id=?", (doc_id,)
+    ).fetchone()
+    if row is None:
+        return True
+    new_title, new_date = parsed[1], parsed[2]
+    return row["title"] != new_title or row["date"] != new_date
+
+
 def _reconcile_sync_op(
     con: sqlite3.Connection,
     op: str,
@@ -1786,7 +1808,9 @@ def _reconcile_sync_op(
         mtime_ns, size = parsed[-3], parsed[-2]
         if row["sha256"] == digest:
             if force_reparse:
-                return ("upd", sname, rel, (row["id"], parsed), True)
+                if _reconcile_meta_differs(con, row["id"], parsed):
+                    return ("upd", sname, rel, (row["id"], parsed), True)
+                return None
             if row["mtime_ns"] != mtime_ns or row["size"] != size:
                 return (
                     "mtime",
@@ -1807,7 +1831,9 @@ def _reconcile_sync_op(
         digest = parsed[-1]
         if row["sha256"] == digest:
             if force_reparse:
-                return ("upd", sname, rel, (row["id"], parsed), True)
+                if _reconcile_meta_differs(con, row["id"], parsed):
+                    return ("upd", sname, rel, (row["id"], parsed), True)
+                return None
             mtime_ns, size = parsed[-3], parsed[-2]
             return (
                 "mtime",
@@ -1834,8 +1860,8 @@ def _plan_incremental_sync(
     checksum: bool,
     full_config: Config | None,
     prune_removed_sources: bool,
-) -> tuple[list[SyncOp], int, list[str], set[str]]:
-    unchanged = 0
+) -> tuple[list[SyncOp], int, set[tuple[str, str]], list[str], set[str]]:
+    unchanged_keys: set[tuple[str, str]] = set()
     pending: list[SyncOp] = []
     sources_meta_dirty: set[str] = set()
     stale: list[str] = []
@@ -1893,7 +1919,8 @@ def _plan_incremental_sync(
                                 ("del", src.name, rel, doc_row["id"])
                             )
                         continue
-                    unchanged += u
+                    if u:
+                        unchanged_keys.add((src.name, rel))
                     for op in ops:
                         pending.append(op)
                 for doc_row in db_docs.values():
@@ -1906,21 +1933,7 @@ def _plan_incremental_sync(
             pending.append(("drop_src", name, "", None))
     finally:
         con.close()
-    return pending, unchanged, stale, sources_meta_dirty
-
-
-def _sync_result_counts(
-    plan_unchanged: int,
-    pending_ops: list[SyncOp],
-    content_touched: set[tuple[str, str]],
-) -> int:
-    pending_keys: set[tuple[str, str]] = set()
-    for packed in pending_ops:
-        kind, sname, rel, _payload, _force = _unpack_sync_op(packed)
-        if kind in ("add", "upd", "del", "mtime"):
-            pending_keys.add((sname, rel))
-    overlap = sum(1 for key in content_touched if key not in pending_keys)
-    return max(0, plan_unchanged - overlap)
+    return pending, len(unchanged_keys), unchanged_keys, stale, sources_meta_dirty
 
 
 def _apply_packed_sync_op(
@@ -1986,14 +1999,17 @@ def _incremental_sync(
         raise MDKBError("No available sources to sync")
 
     session_added = session_updated = session_deleted = 0
-    content_touched: set[tuple[str, str]] = set()
+    session_modified_keys: set[tuple[str, str]] = set()
+    content_sources: set[str] = set()
     con: sqlite3.Connection | None = None
     try:
         for attempt in range(3):
+            attempt_reconcile_unchanged = 0
             try:
                 (
                     pending_ops,
-                    plan_unchanged,
+                    _plan_unchanged_n,
+                    plan_unchanged_keys,
                     _stale,
                     sources_meta_dirty,
                 ) = _plan_incremental_sync(
@@ -2009,12 +2025,18 @@ def _incremental_sync(
                 raise _sync_busy_error(e) from e
 
             write_needed = bool(pending_ops) or bool(sources_meta_dirty)
-            unchanged_out = _sync_result_counts(
-                plan_unchanged, pending_ops, content_touched
+            unchanged_out = (
+                len(plan_unchanged_keys - session_modified_keys)
+                + attempt_reconcile_unchanged
             )
 
             if not write_needed:
-                ro = connect_readonly(dbpath)
+                try:
+                    ro = connect_readonly(dbpath)
+                except sqlite3.OperationalError as e:
+                    if "locked" in str(e).lower() and attempt < 2:
+                        continue
+                    raise _sync_busy_error(e) from e
                 try:
                     files_total = ro.execute(
                         "SELECT COUNT(*) FROM docs"
@@ -2053,11 +2075,11 @@ def _incremental_sync(
                 raise _sync_busy_error(e) from e
 
             try:
-                content_sources: set[str] = set()
                 ts = datetime.now(timezone.utc).strftime(
                     "%Y-%m-%dT%H:%M:%SZ"
                 )
                 batch_failed = False
+                files_total = secs_total = 0
                 if not pending_ops and sources_meta_dirty:
                     meta_txn = False
                     try:
@@ -2068,6 +2090,12 @@ def _incremental_sync(
                                 _upsert_source_row(
                                     con, src, last_updated_at=None
                                 )
+                        files_total = con.execute(
+                            "SELECT COUNT(*) FROM docs"
+                        ).fetchone()[0]
+                        secs_total = con.execute(
+                            "SELECT COUNT(*) FROM sections"
+                        ).fetchone()[0]
                         con.execute("COMMIT")
                         meta_txn = False
                     except sqlite3.OperationalError as e:
@@ -2083,12 +2111,6 @@ def _incremental_sync(
                         raise
                     if batch_failed:
                         continue
-                    files_total = con.execute(
-                        "SELECT COUNT(*) FROM docs"
-                    ).fetchone()[0]
-                    secs_total = con.execute(
-                        "SELECT COUNT(*) FROM sections"
-                    ).fetchone()[0]
                     elapsed_ms = int((time.perf_counter() - t0) * 1000)
                     return {
                         "db": dbpath,
@@ -2125,10 +2147,15 @@ def _incremental_sync(
                             )
                             if fixed is not None:
                                 reconciled_batch.append(fixed)
+                            elif (sname, rel) not in session_modified_keys:
+                                attempt_reconcile_unchanged += 1
                         batch_added = batch_updated = batch_deleted = 0
                         batch_touched: set[tuple[str, str]] = set()
                         batch_content_sources: set[str] = set()
                         for packed in reconciled_batch:
+                            kind, sname, rel, _payload, _force = _unpack_sync_op(
+                                packed
+                            )
                             ba, bu, bd = _apply_packed_sync_op(
                                 con,
                                 packed,
@@ -2138,6 +2165,8 @@ def _incremental_sync(
                             batch_added += ba
                             batch_updated += bu
                             batch_deleted += bd
+                            if ba or bu or bd:
+                                session_modified_keys.add((sname, rel))
                         is_last = i + SYNC_BATCH_SIZE >= len(pending_ops)
                         if is_last:
                             upsert_names = (
@@ -2156,13 +2185,22 @@ def _incremental_sync(
                                     _upsert_source_row(
                                         con, src, last_updated_at=lu
                                     )
+                        files_total = con.execute(
+                            "SELECT COUNT(*) FROM docs"
+                        ).fetchone()[0]
+                        secs_total = con.execute(
+                            "SELECT COUNT(*) FROM sections"
+                        ).fetchone()[0]
                         con.execute("COMMIT")
                         txn_open = False
                         session_added += batch_added
                         session_updated += batch_updated
                         session_deleted += batch_deleted
-                        content_touched |= batch_touched
                         content_sources |= batch_content_sources
+                        unchanged_out = (
+                            len(plan_unchanged_keys - session_modified_keys)
+                            + attempt_reconcile_unchanged
+                        )
                     except sqlite3.OperationalError as e:
                         if txn_open:
                             con.execute("ROLLBACK")
@@ -2185,15 +2223,6 @@ def _incremental_sync(
                         raise
                 if batch_failed:
                     continue
-                unchanged_out = _sync_result_counts(
-                    plan_unchanged, [], content_touched
-                )
-                files_total = con.execute(
-                    "SELECT COUNT(*) FROM docs"
-                ).fetchone()[0]
-                secs_total = con.execute(
-                    "SELECT COUNT(*) FROM sections"
-                ).fetchone()[0]
                 elapsed_ms = int((time.perf_counter() - t0) * 1000)
                 return {
                     "db": dbpath,
@@ -2667,7 +2696,7 @@ def _create_cli_parser(json_errors: bool) -> _MDKBArgumentParser:
 def _dispatch_cli_command(args: argparse.Namespace) -> None:
     as_json = getattr(args, "json", False)
     if args.command == "build":
-        if args.config:
+        if args.config is not None:
             if args.src or args.db or args.profile:
                 raise CLIUsageError(
                     "Use either --config or (src, db, --profile), not both"
@@ -2687,7 +2716,7 @@ def _dispatch_cli_command(args: argparse.Namespace) -> None:
                 f"{out['db']} ({out['bytes'] / 1e6:.1f} MB)"
             )
     elif args.command == "sync":
-        if args.config:
+        if args.config is not None:
             if args.src or args.db or args.profile:
                 raise CLIUsageError(
                     "Use either --config or (src, db, --profile), not both"
