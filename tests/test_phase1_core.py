@@ -533,10 +533,19 @@ class Phase1CoreTests(unittest.TestCase):
             nkeys = rng.randint(0, 6)
             for k in range(nkeys):
                 lines.append(f"k{k}: {rng.randint(0, 9)}")
-            if rng.random() < 0.1:
+            roll = rng.random()
+            if roll < 0.08:
+                lines.append('globs: ["app/[id]/page.tsx", "lib/*.ts"]')
+            elif roll < 0.16:
                 lines.append("globs: []")
-            if rng.random() < 0.1:
+            elif roll < 0.22:
                 lines.append('g: ["a", "b"]')
+            elif roll < 0.28:
+                lines.append("globs: [[a, b]]")
+            elif roll < 0.34:
+                lines.extend(["desc: |+", "  line", ""])
+            if rng.random() < 0.05:
+                lines.append('bad: ["unclosed]')
             lines.append("---")
             body_lines = rng.randint(0, 5)
             for _b in range(body_lines):
@@ -550,6 +559,11 @@ class Phase1CoreTests(unittest.TestCase):
             self.assertLessEqual(n, len(text.splitlines()))
             if n:
                 self.assertTrue(meta)
+            if 'globs: ["app/[id]/page.tsx"' in text and "unclosed" not in text:
+                self.assertEqual(
+                    meta.get("globs"),
+                    ["app/[id]/page.tsx", "lib/*.ts"],
+                )
 
 
 class Phase1ReviewFixTests(unittest.TestCase):
@@ -652,14 +666,21 @@ class Phase1ReviewFixTests(unittest.TestCase):
             )
         go = os.path.join(self.tmp, "go")
         code = f"""
-import os, sys, time
+import os, sys
 sys.path.insert(0, {str(REPO)!r})
 import md_kb as m
-while not os.path.exists({go!r}):
-    time.sleep(0.005)
+fd = os.open({go!r}, os.O_RDONLY)
+try:
+    select = __import__("select").select
+    while True:
+        r, _, _ = select([fd], [], [], 0.05)
+        if r:
+            break
+finally:
+    os.close(fd)
 try:
     r = m.sync({src!r}, {self.db!r}, "generic")
-    print("OK", r["added"], r["unchanged"])
+    print("OK", r["added"], r["updated"], r["deleted"], r["unchanged"])
 except Exception as e:
     print("ERR", type(e).__name__, e)
 """
@@ -669,11 +690,13 @@ except Exception as e:
         p2 = subprocess.Popen(
             [self.py, "-c", code], stdout=subprocess.PIPE, text=True
         )
-        time.sleep(0.2)
         open(go, "w").close()
-        o1 = p1.communicate(timeout=60)[0]
-        o2 = p2.communicate(timeout=60)[0]
-        self.assertNotIn("ERR IntegrityError", o1 + o2)
+        o1 = p1.communicate(timeout=120)[0].strip()
+        o2 = p2.communicate(timeout=120)[0].strip()
+        for line in (o1, o2):
+            self.assertTrue(line.startswith("OK "), line)
+        added_sum = sum(int(line.split()[1]) for line in (o1, o2))
+        self.assertEqual(added_sum, 80)
         con = sqlite3.connect(self.db)
         self.assertEqual(con.execute("SELECT COUNT(*) FROM docs").fetchone()[0], 80)
         con.close()
@@ -714,8 +737,9 @@ except Exception as e:
         self._write("b.md", "## B\n\nworld\n", base=src)
         locker = sqlite3.connect(self.db, isolation_level=None)
         locker.execute("BEGIN EXCLUSIVE")
-        with self.assertRaises(mkb.MDKBError) as ctx:
-            mkb.sync(src, self.db, "generic")
+        with mock.patch.object(mkb, "_BUSY_TIMEOUT_MS", 80):
+            with self.assertRaises(mkb.MDKBError) as ctx:
+                mkb.sync(src, self.db, "generic")
         self.assertIn("busy", str(ctx.exception).lower())
         locker.execute("ROLLBACK")
         locker.close()
@@ -825,6 +849,7 @@ except Exception as e:
 
     def test_include_matches_root_readme_only(self):
         self.assertTrue(mkb._include_matches("README.md", "README.md"))
+        self.assertTrue(mkb._include_matches("README.MD", "README.md"))
         self.assertFalse(mkb._include_matches("sub/README.md", "README.md"))
 
     def test_cli_sync_source_empty_rejected(self):
@@ -870,16 +895,31 @@ except Exception as e:
         self.assertIn('".md"', c.sources[0].config_json)
 
     def test_frontmatter_adversarial_shapes_no_raise(self):
-        samples = [
-            '---\nglobs: ["unclosed]\n---\n',
-            "---\nglobs: [[a, b]]\n---\n",
-            "---\ndesc: |+\n  hello\n\n---\n",
-            "---\ndesc: >\n  hello\n\n\n\n---\n",
+        cases = [
+            (
+                '---\nglobs: ["unclosed]\n---\n',
+                lambda m: m.get("globs") == '["unclosed]',
+            ),
+            ("---\nglobs: [[a, b]]\n---\n", lambda m: m.get("globs") == "[[a, b]]"),
+            (
+                "---\ndesc: |+\n  hello\n\n\n---\n",
+                lambda m: m.get("desc") == "hello\n\n\n",
+            ),
+            (
+                "---\ndesc: >+\n  hello\n\n---\n",
+                lambda m: m.get("desc") == "hello\n\n",
+            ),
+            (
+                '---\nglobs: ["app/[id]/page.tsx", "lib/*.ts"]\n---\n',
+                lambda m: m.get("globs")
+                == ["app/[id]/page.tsx", "lib/*.ts"],
+            ),
         ]
-        for txt in samples:
+        for txt, check in cases:
             meta, _, n = mkb.parse_frontmatter_and_body(txt)
             self.assertIsInstance(meta, dict)
             self.assertGreaterEqual(n, 0)
+            self.assertTrue(check(meta), meta)
 
     def test_sort_date_deterministic_with_source_tiebreak(self):
         s1 = os.path.join(self.tmp, "s1")
@@ -917,6 +957,140 @@ except Exception as e:
         con.close()
         hits = mkb.search(self.db, "shared", sort="date")
         self.assertEqual([h["source"] for h in hits], ["aaa", "bbb"])
+
+    def test_config_drift_profile_reparse_docs(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        self._write(
+            "2026-05-01-note.md",
+            "---\nname: CustomMemTitle\ndate: 2026-05-01\n---\n\n## Sec\n\nhello\n",
+            base=src,
+        )
+        cfg = os.path.join(self.tmp, "c.json")
+        with open(cfg, "w") as f:
+            json.dump(
+                {
+                    "db": self.db,
+                    "sources": [
+                        {
+                            "name": "s1",
+                            "path": src,
+                            "profile": "generic",
+                            "date_source": "none",
+                        }
+                    ],
+                },
+                f,
+            )
+        mkb.build(config=cfg)
+        with open(cfg, "w") as f:
+            json.dump(
+                {
+                    "db": self.db,
+                    "sources": [
+                        {
+                            "name": "s1",
+                            "path": src,
+                            "profile": "claude-memory",
+                            "date_source": "auto",
+                        }
+                    ],
+                },
+                f,
+            )
+        out = mkb.sync(config=cfg)
+        self.assertEqual(out["updated"], 1)
+        con = sqlite3.connect(self.db)
+        title, dt = con.execute(
+            "SELECT title, date FROM docs WHERE path=?",
+            ("2026-05-01-note.md",),
+        ).fetchone()
+        con.close()
+        self.assertEqual(title, "CustomMemTitle")
+        self.assertEqual(dt, "2026-05-01")
+
+    def test_touch_only_preserves_last_updated_at(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        p = self._write("a.md", "## A\n\nhello\n", base=src)
+        mkb.build(src, self.db, "generic")
+        con = sqlite3.connect(self.db)
+        con.execute(
+            "UPDATE sources SET last_updated_at = '2020-01-01T00:00:00Z'"
+        )
+        con.commit()
+        con.close()
+        st = os.stat(p)
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+        mkb.sync(src, self.db, "generic")
+        con = sqlite3.connect(self.db)
+        lu = con.execute("SELECT last_updated_at FROM sources").fetchone()[0]
+        con.close()
+        self.assertEqual(lu, "2020-01-01T00:00:00Z")
+
+    def test_parallel_sync_with_readonly_search(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        self._write("a.md", "## A\n\nparallel keyword\n", base=src)
+        mkb.build(src, self.db, "generic")
+        go = os.path.join(self.tmp, "go")
+        sync_code = f"""
+import os, sys
+sys.path.insert(0, {str(REPO)!r})
+import md_kb as m
+fd = os.open({go!r}, os.O_RDONLY)
+try:
+    select = __import__("select").select
+    while True:
+        r, _, _ = select([fd], [], [], 0.05)
+        if r:
+            break
+finally:
+    os.close(fd)
+m.sync({src!r}, {self.db!r}, "generic")
+print("SYNC_DONE")
+"""
+        read_code = f"""
+import sys
+sys.path.insert(0, {str(REPO)!r})
+import md_kb as m
+for _ in range(30):
+    m.search({self.db!r}, "keyword", limit=5)
+print("READ_DONE")
+"""
+        ps = subprocess.Popen(
+            [self.py, "-c", sync_code], stdout=subprocess.PIPE, text=True
+        )
+        pr = subprocess.Popen(
+            [self.py, "-c", read_code], stdout=subprocess.PIPE, text=True
+        )
+        open(go, "w").close()
+        out_s = ps.communicate(timeout=60)[0]
+        out_r = pr.communicate(timeout=60)[0]
+        self.assertIn("SYNC_DONE", out_s)
+        self.assertIn("READ_DONE", out_r)
+
+    def test_sync_batch_lock_midway_preserves_added_total(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        mkb.build(src, self.db, "generic")
+        for i in range(65):
+            self._write(f"f{i:03d}.md", f"## H{i}\n\nbody\n", base=src)
+        orig = mkb._apply_doc_change
+        count = [0]
+        fired = [False]
+
+        def lock_once(*a, **kw):
+            count[0] += 1
+            if count[0] == 55 and not fired[0]:
+                fired[0] = True
+                raise sqlite3.OperationalError("database is locked")
+            return orig(*a, **kw)
+
+        with mock.patch.object(mkb, "_apply_doc_change", side_effect=lock_once):
+            out = mkb.sync(src, self.db, "generic")
+        self.assertEqual(out["added"], 65)
+        self.assertEqual(out["unchanged"], 0)
 
     def test_library_apis_stdout_silent(self):
         src = os.path.join(self.tmp, "src")
